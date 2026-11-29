@@ -96,6 +96,63 @@ impl Locator {
         }
         Locator::Label(s.to_string())
     }
+
+    /// An `@ref` as a backend may splice it into page JS or a selector: 1–64 of
+    /// `[A-Za-z0-9_-]`, which snapshots' refs (`e12`) always are. Anything else
+    /// is refused, never escaped and used.
+    pub fn checked_ref(r: &str) -> Result<&str> {
+        let ok = !r.is_empty()
+            && r.len() <= 64
+            && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if ok {
+            Ok(r)
+        } else {
+            Err(anyhow!(
+                "not an @ref: {:?} — a ref is letters, digits, '_' or '-' (e.g. @e12, from snapshot)",
+                r.chars().take(40).collect::<String>()
+            ))
+        }
+    }
+
+    /// `Ok` unless this is an `@ref` that [`Locator::checked_ref`] refuses.
+    pub fn check(&self) -> Result<()> {
+        if let Locator::Ref(r) = self {
+            Locator::checked_ref(r)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod locator_tests {
+    use super::*;
+
+    #[test]
+    fn a_ref_is_letters_digits_underscore_or_dash_and_nothing_else_is_spliced() {
+        for ok in ["e12", "E_3", "a-b", "x"] {
+            assert_eq!(Locator::checked_ref(ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "e1\"]",
+            "e1'); alert(1); ('",
+            "e1 e2",
+            "e1\\",
+            "é1",
+            "e1`",
+            "e1}",
+        ] {
+            let e = Locator::checked_ref(bad).unwrap_err().to_string();
+            assert!(e.starts_with("not an @ref"), "{bad:?}: {e}");
+        }
+        assert!(Locator::checked_ref(&"e".repeat(65)).is_err());
+        assert!(Locator::checked_ref(&"e".repeat(64)).is_ok());
+        assert!(Locator::parse("@e1'x").check().is_err());
+        assert!(Locator::parse("@e12").check().is_ok());
+        // only refs are checked here: css and labels are passed as JSON strings
+        assert!(Locator::parse("css:a[href='x']").check().is_ok());
+        assert!(Locator::parse("Sign in").check().is_ok());
+    }
 }
 
 /// A rectangle in logical screen points, origin top-left.

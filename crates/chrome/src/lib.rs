@@ -208,7 +208,7 @@ impl ChromeController {
         let (x, y) = match loc {
             Locator::Point { x, y } => (*x, *y),
             _ => {
-                let v = self.eval(&locate_box_js(loc)).await?;
+                let v = self.eval(&locate_box_js(loc)?).await?;
                 let b: Box2 = serde_json::from_value(v).map_err(|e| anyhow!("element box: {e}"))?;
                 self.rng(|rng| realistic::click_point(rng, b.x, b.y, b.w, b.h))
                     .unwrap_or((b.x + b.w / 2.0, b.y + b.h / 2.0))
@@ -282,17 +282,18 @@ fn read_pointer(file: &PathBuf) -> Option<(f64, f64)> {
 
 /// JS that finds the element a locator names, scrolls it into view, and
 /// returns its box — the realistic click's target. Finds as `click` does.
-fn locate_box_js(loc: &Locator) -> String {
-    let find = find_js(loc);
-    format!(
+fn locate_box_js(loc: &Locator) -> Result<String> {
+    let find = find_js(loc)?;
+    Ok(format!(
         "(async () => {{ const el = {find}; el.scrollIntoView({{block:'center'}}); await new Promise(r => requestAnimationFrame(() => r())); const b = el.getBoundingClientRect(); return {{ x: b.left, y: b.top, w: b.width, h: b.height }}; }})()"
-    )
+    ))
 }
 
 /// A JS expression yielding the element a locator names, or throwing. Finds as
-/// `click` does.
-fn find_js(loc: &Locator) -> String {
-    match loc {
+/// `click` does. An `@ref` outside `[A-Za-z0-9_-]` is refused: it is spliced raw.
+fn find_js(loc: &Locator) -> Result<String> {
+    loc.check()?;
+    Ok(match loc {
         Locator::Ref(r) => format!(
             "document.querySelector('[data-abf-ref=\"{r}\"]') || (() => {{ throw new Error('no element @{r}'); }})()"
         ),
@@ -310,7 +311,7 @@ fn find_js(loc: &Locator) -> String {
             n = js_str(&name.clone().unwrap_or_default().to_lowercase())
         ),
         Locator::Point { x, y } => format!("document.elementFromPoint({x},{y})"),
-    }
+    })
 }
 
 #[async_trait]
@@ -381,6 +382,7 @@ impl Controller for ChromeController {
     }
 
     async fn click(&self, loc: &Locator) -> Result<()> {
+        loc.check()?;
         if self.realistic.is_some() {
             return self.realistic_click(loc).await;
         }
@@ -477,6 +479,7 @@ impl Controller for ChromeController {
     }
 
     async fn set_files(&self, loc: &Locator, paths: &[String]) -> Result<()> {
+        loc.check()?;
         let selector = match loc {
             Locator::Ref(r) => format!("[data-abf-ref=\"{r}\"]"),
             Locator::Css(s) => s.clone(),
@@ -509,14 +512,14 @@ impl Controller for ChromeController {
     }
 
     async fn select_option(&self, loc: &Locator, choice: &str) -> Result<String> {
-        let find = find_js(loc);
+        let find = find_js(loc)?;
         let read: select::Read = serde_json::from_value(self.eval(&select::read_js(&find)).await?)
             .map_err(|e| anyhow!("reading the select's options: {e}"))?;
         let index = select::pick(&read.options, choice).map_err(|e| anyhow!(e))?;
         if self.realistic.is_some() {
             // a person's pick, for a screencast: the pointer goes to the select
             // first. Its native popup is never opened, so nothing is pressed.
-            if let Ok(v) = self.eval(&locate_box_js(loc)).await {
+            if let Ok(v) = self.eval(&locate_box_js(loc)?).await {
                 if let Ok(b) = serde_json::from_value::<Box2>(v) {
                     self.ensure_cursor().await;
                     self.glide(b.x + b.w / 2.0, b.y + b.h / 2.0).await?;

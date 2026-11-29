@@ -9,6 +9,12 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Security
+- **An `@ref` is only letters, digits, `_` or `-`** (1–64), checked before
+  chrome and firefox splice it into page JS or a selector (`click`, `upload`,
+  `select`, the realistic click). Anything else fails with `not an @ref: …`
+  instead of reaching the page. Snapshots' refs (`e12`) are unaffected.
+
 ### Added
 - **Chrome: `select <locator> <value|label>`** (MCP tool `select`,
   `capabilities.select`). Chooses an option of a native `<select>` in-band:
