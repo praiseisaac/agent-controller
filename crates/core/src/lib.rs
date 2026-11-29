@@ -60,7 +60,10 @@ impl std::str::FromStr for Backend {
 
 /// A way to address an element. Backends interpret the variants they support and
 /// return [`Error`] for the rest (advertised via [`Capabilities`]).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Not `Deserialize`: a locator is made by [`Locator::parse`], which refuses a
+/// bad `@ref`, and a deserializer would make a `Ref` without that check.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum Locator {
     /// `@eN` reference produced by the most recent [`Controller::snapshot`].
@@ -159,6 +162,11 @@ mod locator_tests {
         assert!(matches!(Locator::parse("(1,2)").unwrap(), Locator::Point { .. }));
         // a Ref built directly is still caught by check(), which backends call
         assert!(Locator::Ref("e1'x".into()).check().is_err());
+        // and nothing deserializes one past parse: Locator derives no Deserialize
+        let src = include_str!("lib.rs");
+        let at = src.find("pub enum Locator {").unwrap();
+        let derive = src[..at].rfind("#[derive(").unwrap();
+        assert!(!src[derive..at].contains("Deserialize"), "Locator must not derive Deserialize");
     }
 }
 

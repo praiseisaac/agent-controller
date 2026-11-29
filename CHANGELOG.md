@@ -17,6 +17,8 @@ The running binary reports its version with `agent-controller --version`
   `Locator::Ref` they are handed directly before splicing it into page JS or a
   selector. The error is `not an @ref: …`. Snapshots' refs (`e12`) are
   unaffected.
+  `Locator` no longer derives `Deserialize`, so nothing can build a `Ref`
+  past `parse`.
 
 ### Added
 - **Chrome: `select <locator> <value|label>`** (MCP tool `select`,
