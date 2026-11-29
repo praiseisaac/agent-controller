@@ -18,7 +18,8 @@ The running binary reports its version with `agent-controller --version`
   skipped (the next one in the range is tried) and never connected to. The port
   a session launched on is kept in `config.port` and tried first next time. A
   launch whose Chrome exits, or whose port answers as another browser, fails at
-  once with the port and its holder (`pid … (command, profile …)`).
+  once with the port and its holder (`pid … (command, profile …/name/profile)`:
+  the profile's last two parts only, never the home folder's path).
 
 ### Changed
 - **Chrome: the realistic cursor runs in an isolated world.** Its script and

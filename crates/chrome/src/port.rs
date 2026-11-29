@@ -138,8 +138,37 @@ pub fn user_data_dir(args: &str) -> Option<&str> {
     Some(rest[..end].trim_end())
 }
 
+/// A profile path as an error shows it: its last two parts only ("…/name/profile"),
+/// never the full path, so a home folder's name never lands in a message.
+pub fn short_profile(dir: &str) -> String {
+    short_profile_under(dir, std::env::var("HOME").ok().as_deref())
+}
+
+/// `short_profile` with the home folder given: a path under it is counted from
+/// `~`, so the home folder itself is never one of the parts shown.
+pub fn short_profile_under(dir: &str, home: Option<&str>) -> String {
+    let home = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| !h.is_empty());
+    let (root, rel) = match home {
+        Some(h) if dir.trim_end_matches('/') == h => ("~", ""),
+        Some(h) if dir.starts_with(&format!("{h}/")) => ("~", &dir[h.len()..]),
+        _ => ("", dir),
+    };
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 2 || (root.is_empty() && !parts.is_empty()) {
+        let keep = &parts[parts.len().saturating_sub(2)..];
+        return format!("…/{}", keep.join("/"));
+    }
+    match (root, parts.is_empty()) {
+        ("~", true) => "~".to_string(),
+        ("~", false) => format!("~/{}", parts.join("/")),
+        _ => "…".to_string(),
+    }
+}
+
 /// Who listens on `port`, in words — "pid 16075 (Google Chrome, profile
-/// /…/profile)" — best effort, read only: `lsof` and `ps`, nothing is signalled.
+/// …/ad-moodboard/profile)" — best effort, read only: `lsof` and `ps`, nothing is signalled.
 pub fn holder(port: u16) -> Option<String> {
     let out = std::process::Command::new("lsof")
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
@@ -161,7 +190,7 @@ pub fn holder(port: u16) -> Option<String> {
         what.push(cmd);
     }
     if let Some(dir) = user_data_dir(&args) {
-        what.push(format!("profile {dir}"));
+        what.push(format!("profile {}", short_profile(dir)));
     }
     Some(if what.is_empty() {
         format!("pid {pid}")
@@ -289,5 +318,22 @@ mod tests {
             Some("/a b/p")
         );
         assert_eq!(user_data_dir("chrome"), None);
+    }
+
+    #[test]
+    fn a_profile_shows_its_last_two_parts_never_the_home_path() {
+        let home = Some("/Users/x");
+        let ad = "/Users/x/.agent-controller/sessions/chrome/ad-moodboard/profile";
+        assert_eq!(short_profile_under(ad, home), "…/ad-moodboard/profile");
+        assert_eq!(short_profile_under(ad, None), "…/ad-moodboard/profile");
+        assert_eq!(short_profile_under("/Users/x", home), "~");
+        assert_eq!(short_profile_under("/Users/x/", Some("/Users/x/")), "~");
+        assert_eq!(short_profile_under("/Users/x/p", home), "~/p");
+        assert_eq!(short_profile_under("/Users/xy/a/b/c", home), "…/b/c");
+        assert_eq!(short_profile_under("/tmp/p", home), "…/tmp/p");
+        assert_eq!(short_profile_under("", home), "…");
+        for d in ["/Users/x", "/Users/x/a", "/Users/x/a/b", "/Users/x/a/b/c"] {
+            assert!(!short_profile_under(d, home).contains("Users"), "{d}");
+        }
     }
 }
