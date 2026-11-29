@@ -246,6 +246,7 @@ impl Controller for SafariController {
             coordinates: true,
             screenshot: true,
             upload: false,
+            select: false,
         }
     }
 }

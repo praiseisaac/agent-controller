@@ -214,6 +214,9 @@ pub struct Capabilities {
     pub screenshot: bool,
     /// Attach files to a file `<input>` in-band ([`Controller::set_files`]).
     pub upload: bool,
+    /// Choose an option of a native `<select>` in-band ([`Controller::select_option`]).
+    #[serde(default)]
+    pub select: bool,
 }
 
 /// Construction inputs common across backends; each uses what applies.
@@ -302,6 +305,15 @@ pub trait Controller: Send + Sync {
     /// are absolute file paths. Backends without a DOM return an error.
     async fn set_files(&self, _loc: &Locator, _paths: &[String]) -> Result<()> {
         Err(anyhow!("file upload is not supported by this backend"))
+    }
+
+    /// Choose one option of a native `<select>` (browsers), in-band — the
+    /// browser's own option popup is never opened. `loc` addresses the select;
+    /// `choice` names the option by its value or its visible label. The page
+    /// gets `input` and `change` as from a person's pick. Returns the chosen
+    /// option in words. Backends without a DOM return an error.
+    async fn select_option(&self, _loc: &Locator, _choice: &str) -> Result<String> {
+        Err(anyhow!("select is not supported by this backend"))
     }
 
     /// Which backend this is.

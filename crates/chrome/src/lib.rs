@@ -7,6 +7,9 @@
 //! ## Automation guidance
 //! - Upload files with `upload @ref <abs path>` (CDP `DOM.setFileInputFiles`):
 //!   in-band, no OS picker, no focus stealing.
+//! - Choose a native `<select>`'s option with `select @ref <value|label>`
+//!   (`select.rs`): set in-band with input/change fired; the popup the browser
+//!   draws outside the page is never opened.
 //! - Re-snapshot after the page changes; stale `@ref`s fail with "no element".
 //! - Windows cold-start at 1360x800 (~1.7:1) unless configured
 //!   (`Options::launch`); a running Chrome is not resized.
@@ -19,6 +22,7 @@ mod cdp;
 mod launch;
 pub mod port;
 pub mod realistic;
+pub mod select;
 
 use agent_controller_core::{
     anyhow, Backend, BackendFactory, Capabilities, Controller, Element, Identity, Image,
@@ -279,7 +283,16 @@ fn read_pointer(file: &PathBuf) -> Option<(f64, f64)> {
 /// JS that finds the element a locator names, scrolls it into view, and
 /// returns its box — the realistic click's target. Finds as `click` does.
 fn locate_box_js(loc: &Locator) -> String {
-    let find = match loc {
+    let find = find_js(loc);
+    format!(
+        "(async () => {{ const el = {find}; el.scrollIntoView({{block:'center'}}); await new Promise(r => requestAnimationFrame(() => r())); const b = el.getBoundingClientRect(); return {{ x: b.left, y: b.top, w: b.width, h: b.height }}; }})()"
+    )
+}
+
+/// A JS expression yielding the element a locator names, or throwing. Finds as
+/// `click` does.
+fn find_js(loc: &Locator) -> String {
+    match loc {
         Locator::Ref(r) => format!(
             "document.querySelector('[data-abf-ref=\"{r}\"]') || (() => {{ throw new Error('no element @{r}'); }})()"
         ),
@@ -297,10 +310,7 @@ fn locate_box_js(loc: &Locator) -> String {
             n = js_str(&name.clone().unwrap_or_default().to_lowercase())
         ),
         Locator::Point { x, y } => format!("document.elementFromPoint({x},{y})"),
-    };
-    format!(
-        "(async () => {{ const el = {find}; el.scrollIntoView({{block:'center'}}); await new Promise(r => requestAnimationFrame(() => r())); const b = el.getBoundingClientRect(); return {{ x: b.left, y: b.top, w: b.width, h: b.height }}; }})()"
-    )
+    }
 }
 
 #[async_trait]
@@ -498,6 +508,26 @@ impl Controller for ChromeController {
             .map(|_| ())
     }
 
+    async fn select_option(&self, loc: &Locator, choice: &str) -> Result<String> {
+        let find = find_js(loc);
+        let read: select::Read = serde_json::from_value(self.eval(&select::read_js(&find)).await?)
+            .map_err(|e| anyhow!("reading the select's options: {e}"))?;
+        let index = select::pick(&read.options, choice).map_err(|e| anyhow!(e))?;
+        if self.realistic.is_some() {
+            // a person's pick, for a screencast: the pointer goes to the select
+            // first. Its native popup is never opened, so nothing is pressed.
+            if let Ok(v) = self.eval(&locate_box_js(loc)).await {
+                if let Ok(b) = serde_json::from_value::<Box2>(v) {
+                    self.ensure_cursor().await;
+                    self.glide(b.x + b.w / 2.0, b.y + b.h / 2.0).await?;
+                }
+            }
+        }
+        self.eval(&select::choose_js(&find, index, read.multiple))
+            .await?;
+        Ok(select::describe(&read.options[index]))
+    }
+
     fn backend(&self) -> Backend {
         Backend::Chrome
     }
@@ -514,6 +544,7 @@ impl Controller for ChromeController {
             coordinates: true,
             screenshot: true,
             upload: true,
+            select: true,
         }
     }
 }
