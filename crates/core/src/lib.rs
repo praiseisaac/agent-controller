@@ -79,22 +79,23 @@ pub enum Locator {
 
 impl Locator {
     /// Parse a CLI token: `@e3` -> Ref, `css:#id` -> Css, `(120,40)` -> Point,
-    /// anything else -> Label.
-    pub fn parse(s: &str) -> Locator {
+    /// anything else -> Label. An `@ref` that [`Locator::checked_ref`] refuses
+    /// is an error here, so no backend ever receives it.
+    pub fn parse(s: &str) -> Result<Locator> {
         if let Some(rest) = s.strip_prefix('@') {
-            return Locator::Ref(rest.to_string());
+            return Ok(Locator::Ref(Locator::checked_ref(rest)?.to_string()));
         }
         if let Some(rest) = s.strip_prefix("css:") {
-            return Locator::Css(rest.to_string());
+            return Ok(Locator::Css(rest.to_string()));
         }
         if let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
             if let Some((x, y)) = inner.split_once(',') {
                 if let (Ok(x), Ok(y)) = (x.trim().parse(), y.trim().parse()) {
-                    return Locator::Point { x, y };
+                    return Ok(Locator::Point { x, y });
                 }
             }
         }
-        Locator::Label(s.to_string())
+        Ok(Locator::Label(s.to_string()))
     }
 
     /// An `@ref` as a backend may splice it into page JS or a selector: 1–64 of
@@ -147,11 +148,17 @@ mod locator_tests {
         }
         assert!(Locator::checked_ref(&"e".repeat(65)).is_err());
         assert!(Locator::checked_ref(&"e".repeat(64)).is_ok());
-        assert!(Locator::parse("@e1'x").check().is_err());
-        assert!(Locator::parse("@e12").check().is_ok());
-        // only refs are checked here: css and labels are passed as JSON strings
-        assert!(Locator::parse("css:a[href='x']").check().is_ok());
-        assert!(Locator::parse("Sign in").check().is_ok());
+        // parse refuses it: no Locator::Ref with a bad ref comes out of parsing
+        let e = Locator::parse("@e1'x").unwrap_err().to_string();
+        assert!(e.starts_with("not an @ref"), "{e}");
+        assert!(Locator::parse("@").is_err());
+        assert!(matches!(Locator::parse("@e12").unwrap(), Locator::Ref(r) if r == "e12"));
+        // only refs are checked: css and labels are passed as JSON strings
+        assert!(matches!(Locator::parse("css:a[href='x']").unwrap(), Locator::Css(_)));
+        assert!(matches!(Locator::parse("Sign in").unwrap(), Locator::Label(_)));
+        assert!(matches!(Locator::parse("(1,2)").unwrap(), Locator::Point { .. }));
+        // a Ref built directly is still caught by check(), which backends call
+        assert!(Locator::Ref("e1'x".into()).check().is_err());
     }
 }
 

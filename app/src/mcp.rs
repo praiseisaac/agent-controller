@@ -251,6 +251,10 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
         takeover: args.get("takeover").and_then(|v| v.as_bool()).unwrap_or(false),
         launch: launch_overrides(args)?,
     };
+    // a bad locator fails here, before any backend is created or started
+    if let Some(l) = str_arg(args, "locator") {
+        Locator::parse(l)?;
+    }
     let (ctrl, _id) = factory::create(store, backend, opts).await?;
 
     Ok(match name {
@@ -264,7 +268,7 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
             text_result(snap.render())
         }
         "click" => {
-            let loc = Locator::parse(str_arg(args, "locator").unwrap_or_default());
+            let loc = Locator::parse(str_arg(args, "locator").unwrap_or_default())?;
             ctrl.click(&loc).await?;
             text_result("clicked".into())
         }
@@ -290,7 +294,7 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
             json!({ "content": [{ "type": "image", "data": b64, "mimeType": "image/png" }] })
         }
         "upload" => {
-            let loc = Locator::parse(str_arg(args, "locator").unwrap_or_default());
+            let loc = Locator::parse(str_arg(args, "locator").unwrap_or_default())?;
             let paths: Vec<String> = args
                 .get("paths")
                 .and_then(|v| v.as_array())
@@ -300,7 +304,7 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
             text_result(format!("uploaded {} file(s)", paths.len()))
         }
         "select" => {
-            let loc = Locator::parse(str_arg(args, "locator").unwrap_or_default());
+            let loc = Locator::parse(str_arg(args, "locator").unwrap_or_default())?;
             let chosen = ctrl
                 .select_option(&loc, str_arg(args, "choice").unwrap_or_default())
                 .await?;
@@ -308,4 +312,24 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
         }
         other => return Err(anyhow::anyhow!("unknown tool: {other}")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_bad_ref_fails_before_any_backend_is_created() {
+        // the store is never touched: the call fails before factory::create
+        let store = SessionStore::discover(Some(std::env::temp_dir().join("ac-mcp-ref-test"))).unwrap();
+        for (tool, locator) in [("click", "@x\"]'); alert(1); ('"), ("select", "@e`1"), ("upload", "@e 1")] {
+            let args = json!({ "backend": "chrome", "session": "never-started", "locator": locator, "choice": "x", "paths": ["/f"] });
+            let e = run_tool(&store, tool, &args).await.unwrap_err().to_string();
+            assert!(e.starts_with("not an @ref"), "{tool}: {e}");
+        }
+        let src = include_str!("mcp.rs");
+        let check = src.find("        Locator::parse(l)?;").unwrap();
+        let create = src.find("factory::create(store, backend, opts)").unwrap();
+        assert!(check < create);
+    }
 }

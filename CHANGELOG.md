@@ -10,10 +10,13 @@ The running binary reports its version with `agent-controller --version`
 ## [Unreleased]
 
 ### Security
-- **An `@ref` is only letters, digits, `_` or `-`** (1–64), checked before
-  chrome and firefox splice it into page JS or a selector (`click`, `upload`,
-  `select`, the realistic click). Anything else fails with `not an @ref: …`
-  instead of reaching the page. Snapshots' refs (`e12`) are unaffected.
+- **An `@ref` is only letters, digits, `_` or `-`** (1–64). `Locator::parse`
+  now returns `Result` and refuses any other ref, and the CLI and MCP parse the
+  locator before a backend is created, so a bad ref fails before anything
+  starts and no backend receives it. chrome, firefox and safari also check a
+  `Locator::Ref` they are handed directly before splicing it into page JS or a
+  selector. The error is `not an @ref: …`. Snapshots' refs (`e12`) are
+  unaffected.
 
 ### Added
 - **Chrome: `select <locator> <value|label>`** (MCP tool `select`,

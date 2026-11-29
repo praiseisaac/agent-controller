@@ -212,6 +212,17 @@ async fn main() {
 /// grant (they print, or read and write the session store and the config file). Any other
 /// call, including one added later, runs responsible for itself (disclaim.rs; fleet's
 /// SECAUDIT C1 on #5: a call missed from a list of grant users ran on another process's grant).
+/// The locator a command names, parsed: an `@ref` outside `[A-Za-z0-9_-]` is an
+/// error. `run` calls this before it creates a backend.
+fn command_locator(command: &Command) -> Result<Option<Locator>> {
+    match command {
+        Command::Click { locator }
+        | Command::Upload { locator, .. }
+        | Command::Select { locator, .. } => Locator::parse(locator).map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn runs_in_place(command: &Command) -> bool {
     matches!(
         command,
@@ -298,6 +309,8 @@ async fn run() -> Result<()> {
         takeover: cli.takeover,
         launch: launch_overrides(&cli)?,
     };
+    // a bad locator fails here, before any backend is created or started
+    command_locator(&cli.command)?;
     let (ctrl, id) = factory::create(&store, backend, opts).await?;
 
     match cli.command {
@@ -314,7 +327,7 @@ async fn run() -> Result<()> {
             }
         }
         Command::Click { locator } => {
-            let loc = Locator::parse(&locator);
+            let loc = Locator::parse(&locator)?;
             ctrl.click(&loc).await?;
             ok(cli.json, &format!("clicked {locator}"));
         }
@@ -360,7 +373,7 @@ async fn run() -> Result<()> {
             ok(cli.json, &format!("invoked menu {path}"));
         }
         Command::Upload { locator, paths } => {
-            let loc = Locator::parse(&locator);
+            let loc = Locator::parse(&locator)?;
             // Resolve to absolute paths the browser process can read (canonicalize
             // also verifies each file exists before we hand it to the backend).
             let abs: Vec<String> = paths
@@ -375,7 +388,7 @@ async fn run() -> Result<()> {
             ok(cli.json, &format!("uploaded {} file(s) to {locator}", abs.len()));
         }
         Command::Select { locator, choice } => {
-            let loc = Locator::parse(&locator);
+            let loc = Locator::parse(&locator)?;
             let chosen = ctrl.select_option(&loc, &choice).await?;
             ok(cli.json, &format!("selected {chosen} in {locator}"));
         }
@@ -782,6 +795,26 @@ mod tests {
         ] {
             assert!(!runs_in_place(&parsed(argv)), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn a_bad_ref_fails_before_any_backend_is_created() {
+        for argv in [
+            &["--backend", "chrome", "click", "@x\"]'); alert(1); ('"][..],
+            &["--backend", "safari", "click", "@e1'"],
+            &["--backend", "firefox", "upload", "@e1 e2", "/f"],
+            &["--backend", "chrome", "select", "@e`1", "dark"],
+        ] {
+            let e = command_locator(&parsed(argv)).unwrap_err().to_string();
+            assert!(e.starts_with("not an @ref"), "{argv:?}: {e}");
+        }
+        assert!(command_locator(&parsed(&["click", "@e12"])).unwrap().is_some());
+        assert!(command_locator(&parsed(&["snapshot"])).unwrap().is_none());
+        // and run() asks before factory::create, so no backend starts for a bad ref
+        let src = include_str!("main.rs");
+        let check = src.find("    command_locator(&cli.command)?;").expect("run checks the locator");
+        let create = src.find("factory::create(&store, backend, opts)").expect("run creates the backend");
+        assert!(check < create, "the locator is checked before the backend is created");
     }
 
     #[test]

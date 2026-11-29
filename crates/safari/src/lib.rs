@@ -146,6 +146,7 @@ impl Controller for SafariController {
     }
 
     async fn click(&self, loc: &Locator) -> Result<()> {
+        loc.check()?;
         let js = match loc {
             Locator::Ref(r) => format!(
                 "return (() => {{ const el=document.querySelector('[data-abf-ref=\"{r}\"]'); if(!el) throw new Error('no element @{r}'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} el.click(); return true; }})();"
