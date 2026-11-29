@@ -17,6 +17,7 @@
 
 mod cdp;
 mod launch;
+pub mod port;
 pub mod realistic;
 
 use agent_controller_core::{
@@ -589,15 +590,18 @@ impl BackendFactory for ChromeFactory {
         opts: &Options,
     ) -> Result<Box<dyn Controller>> {
         let name = rec.target.clone();
-        let port = port_for(&name);
-        // Reuse a running Chrome on this port, else launch one.
-        let running = reqwest::get(format!("http://127.0.0.1:{port}/json/version"))
-            .await
-            .is_ok();
+        let profile_dir = store.paths(&rec.id)?.dir.join("profile");
+        let recorded = rec
+            .config
+            .get("port")
+            .and_then(|p| p.as_u64())
+            .and_then(|p| u16::try_from(p).ok());
+        // Reuse this session's own running Chrome, else launch on a free port.
+        // A port another program holds is skipped, never connected to.
+        let (port, running) = choose_port(recorded, port_for(&name), &profile_dir).await?;
         let pid = if running {
             None
         } else {
-            let profile_dir = store.paths(&rec.id)?.dir.join("profile");
             launch::launch(port, profile_dir, &opts.launch).await?
         };
         let ws = launch::page_ws(port).await?;
@@ -641,6 +645,34 @@ impl BackendFactory for ChromeFactory {
         ctl.ensure_cursor().await;
         Ok(Box::new(ctl))
     }
+}
+
+/// The port this session uses, and whether its Chrome already runs there:
+/// the first candidate (`port::candidates`) that is this profile's Chrome or
+/// free. Ports held by anything else are skipped and named in the error when
+/// none is left.
+async fn choose_port(
+    recorded: Option<u16>,
+    hashed: u16,
+    profile_dir: &std::path::Path,
+) -> Result<(u16, bool)> {
+    let file = port::read_active_port(profile_dir);
+    let mut held = vec![];
+    for p in port::candidates(recorded, hashed) {
+        let ws = launch::browser_ws(p).await;
+        match port::classify(p, ws.as_deref(), file.as_deref(), || port::is_free(p)) {
+            port::PortState::Ours => return Ok((p, true)),
+            port::PortState::Free => return Ok((p, false)),
+            port::PortState::Held => held.push(p),
+        }
+    }
+    let first = held.first().copied().unwrap_or(hashed);
+    Err(anyhow!(
+        "no free DevTools port: {} port(s) from {} are held by other programs{}",
+        held.len(),
+        port::RANGE_START,
+        port::held_by(first)
+    ))
 }
 
 /// Apply the configured window geometry to the page's window over CDP

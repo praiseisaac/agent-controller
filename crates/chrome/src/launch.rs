@@ -82,21 +82,62 @@ pub async fn launch(port: u16, profile_dir: PathBuf, launch: &LaunchConfig) -> R
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = spawn_detached(&mut cmd).map_err(|e| anyhow!("spawning Chrome: {e}"))?;
+    let mut child = spawn_detached(&mut cmd).map_err(|e| anyhow!("spawning Chrome: {e}"))?;
     let pid = child.id();
-    // Detach: don't wait, don't kill — Chrome persists across CLI invocations.
-    drop(child);
 
+    // Up only when the endpoint on `port` is this profile's Chrome: an answer
+    // from another browser on the port is never taken for ours.
+    let mut answered = false;
     for _ in 0..100 {
-        if reqwest::get(format!("http://127.0.0.1:{port}/json/version"))
-            .await
-            .is_ok()
-        {
-            return Ok(Some(pid));
+        if let Some(ws) = browser_ws(port).await {
+            answered = true;
+            if let Some(file) = crate::port::read_active_port(&profile_dir) {
+                if crate::port::owns(&file, port, &ws) {
+                    // Detach: don't wait, don't kill — Chrome persists across CLI invocations.
+                    drop(child);
+                    return Ok(Some(pid));
+                }
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(anyhow!(
+                "Chrome exited ({status}) before its DevTools endpoint came up on port {port}{}",
+                crate::port::held_by(port)
+            ));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    Err(anyhow!("Chrome CDP endpoint did not come up on port {port}"))
+    drop(child);
+    if answered {
+        Err(anyhow!(
+            "port {port} answered, but not as this session's Chrome (pid {pid}){}",
+            crate::port::held_by(port)
+        ))
+    } else {
+        Err(anyhow!(
+            "Chrome CDP endpoint did not come up on port {port}"
+        ))
+    }
+}
+
+/// The `webSocketDebuggerUrl` of the browser answering `/json/version` on
+/// `port`, if one does.
+pub async fn browser_ws(port: u16) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    let v: serde_json::Value = client
+        .get(format!("http://127.0.0.1:{port}/json/version"))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    v.get("webSocketDebuggerUrl")
+        .and_then(|w| w.as_str())
+        .map(str::to_string)
 }
 
 /// Find (or create) a page target and return its `webSocketDebuggerUrl`.
