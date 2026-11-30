@@ -68,7 +68,7 @@ verb is today's instant input.
 
 | Verb | Realistic | Instant (default) |
 |---|---|---|
-| click | finds the element, glides a pointer to near its centre with `Input.dispatchMouseEvent` (a curved, eased path with a small wobble; a move over 120 px overshoots by 4-10 px and settles back), waits 120-280 ms, presses and releases | the press sequence in the page (`pointerdown`, `mousedown`, `pointerup`, `mouseup`, `click` at the element's centre; works on SVG); `click (x,y)` is `Input.dispatchMouseEvent` move, press, release |
+| click | finds the element, glides a pointer to near its centre with `Input.dispatchMouseEvent` (a curved, eased path with a small wobble; a move over 120 px overshoots by 4-10 px and settles back), waits 120-280 ms, presses and releases | one evaluate finds the element, refuses it if disabled or aria-disabled, scrolls it to the centre and hit-tests the point; then `Input.dispatchMouseEvent` move, press, release there: trusted events (`isTrusted`), on HTML and SVG alike, no waits. `click (x,y)` presses that point |
 | type | one key at a time (`Input.dispatchKeyEvent`), in uneven bursts with a longer gap after spaces, symbols and each burst; a character with no key is inserted as text | `Input.insertText` |
 | press | holds the key 25-90 ms | down and up at once |
 

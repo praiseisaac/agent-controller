@@ -1,4 +1,6 @@
-//! A click in a page, as JavaScript every browser backend shares.
+//! A click in a page as script events, for the browser backends with no
+//! trusted input path (firefox, safari). chrome clicks with real mouse input
+//! (`Input.dispatchMouseEvent`) instead, so its events are `isTrusted`.
 //!
 //! `el.click()` exists only on HTML elements: an SVG `<path>` or `<circle>`
 //! has none, so a click on one threw "el.click is not a function". Instead a

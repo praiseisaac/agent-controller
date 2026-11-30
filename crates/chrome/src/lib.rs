@@ -83,6 +83,21 @@ struct Box2 {
     h: f64,
 }
 
+/// What [`click_target_js`] answers: the point to press, and the element's box.
+#[derive(Deserialize)]
+struct Target {
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    bx: f64,
+    #[serde(default)]
+    by: f64,
+    #[serde(default)]
+    bw: f64,
+    #[serde(default)]
+    bh: f64,
+}
+
 #[derive(Deserialize)]
 struct RawEl {
     r#ref: String,
@@ -202,15 +217,18 @@ impl ChromeController {
         Ok(())
     }
 
-    /// A click at a viewport point: real mouse input through CDP, so whatever
-    /// is drawn there (HTML, SVG, a canvas) takes it as a person's press.
-    async fn click_point(&self, x: f64, y: f64) -> Result<()> {
-        let hit = self
-            .eval(&format!("document.elementFromPoint({x},{y}) !== null"))
-            .await?;
-        if hit != json!(true) {
-            return Err(anyhow!("no element at point ({x},{y})"));
-        }
+    /// Where to press for a click on `loc`, from one evaluate of
+    /// [`click_target_js`]: the element scrolled into view, refused if it is
+    /// disabled or aria-disabled, and a point of it that a hit test reaches.
+    async fn click_target(&self, loc: &Locator) -> Result<Target> {
+        let v = self.eval(&click_target_js(loc)?).await?;
+        serde_json::from_value(v).map_err(|e| anyhow!("click target: {e}"))
+    }
+
+    /// A left click at a viewport point as real mouse input
+    /// (`Input.dispatchMouseEvent`): the page sees trusted events
+    /// (`isTrusted`), on HTML, SVG or a canvas alike.
+    async fn press_at(&self, x: f64, y: f64) -> Result<()> {
         for ev in point_click_events(x, y) {
             self.send("Input.dispatchMouseEvent", ev).await?;
         }
@@ -220,14 +238,13 @@ impl ChromeController {
     /// A person's click: find the element, glide to a point near its centre,
     /// wait a beat, press and release there.
     async fn realistic_click(&self, loc: &Locator) -> Result<()> {
+        // the same checks as an instant click: disabled, covered, hidden
+        let t = self.click_target(loc).await?;
         let (x, y) = match loc {
-            Locator::Point { x, y } => (*x, *y),
-            _ => {
-                let v = self.eval(&locate_box_js(loc)?).await?;
-                let b: Box2 = serde_json::from_value(v).map_err(|e| anyhow!("element box: {e}"))?;
-                self.rng(|rng| realistic::click_point(rng, b.x, b.y, b.w, b.h))
-                    .unwrap_or((b.x + b.w / 2.0, b.y + b.h / 2.0))
-            }
+            Locator::Point { .. } => (t.x, t.y),
+            _ => self
+                .rng(|rng| realistic::click_point(rng, t.bx, t.by, t.bw, t.bh))
+                .unwrap_or((t.x, t.y)),
         };
         self.ensure_cursor().await;
         self.glide(x, y).await?;
@@ -312,6 +329,31 @@ fn point_click_events(x: f64, y: f64) -> Vec<serde_json::Value> {
         json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
         json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }),
     ]
+}
+
+/// JS answering where to press for a click on `loc`, or throwing why not:
+/// - `target is aria-disabled` / `target is disabled` (the element or an
+///   ancestor): a click there does nothing, so it is refused, never silent;
+/// - `target has no size`, `target is outside the viewport`;
+/// - `target is covered by <…>`: a hit test (`elementFromPoint`, through open
+///   shadow roots) at its centre, then at four inner points, never reaches it
+///   or a descendant.
+///
+/// The element is scrolled to the viewport's centre first (`behavior:
+/// 'instant'`, so a page's smooth scrolling cannot move it after the box is
+/// read). A point (`(x,y)`) is pressed as given, once something is there.
+fn click_target_js(loc: &Locator) -> Result<String> {
+    const HELPERS: &str = "const desc = (n) => n ? '<' + n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + (typeof n.className === 'string' && n.className.trim() ? '.' + n.className.trim().split(/\\s+/).slice(0, 2).join('.') : '') + '>' : 'nothing'; const hit = (x, y) => { let h = document.elementFromPoint(x, y); while (h && h.shadowRoot) { const d = h.shadowRoot.elementFromPoint(x, y); if (!d || d === h) break; h = d; } return h; }; const off = (el) => { const a = el.closest && el.closest('[aria-disabled=\"true\"]'); if (a) throw new Error('target is aria-disabled' + (a === el ? '' : ': ' + desc(a))); if (el.matches && el.matches(':disabled')) throw new Error('target is disabled'); };";
+    loc.check()?;
+    if let Locator::Point { x, y } = loc {
+        return Ok(format!(
+            "(() => {{ {HELPERS} const el = hit({x}, {y}); if (!el) throw new Error('no element at point ({x},{y})'); off(el); return {{ x: {x}, y: {y} }}; }})()"
+        ));
+    }
+    let find = find_js(loc)?;
+    Ok(format!(
+        "(() => {{ {HELPERS} const el = {find}; off(el); el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); const r = el.getBoundingClientRect(); if (!(r.width > 0 && r.height > 0)) throw new Error('target has no size (hidden?): ' + desc(el)); const inside = (h) => {{ for (let n = h; n; n = n.parentNode || n.host) if (n === el) return true; return false; }}; let first = null, seen = false; for (const [fx, fy] of [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]) {{ const x = r.left + r.width * fx, y = r.top + r.height * fy; if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue; seen = true; const h = hit(x, y); if (h && inside(h)) return {{ x, y, bx: r.left, by: r.top, bw: r.width, bh: r.height }}; if (!first) first = h; }} if (!seen) throw new Error('target is outside the viewport: ' + desc(el)); throw new Error('target is covered by ' + desc(first) + ': ' + desc(el)); }})()"
+    ))
 }
 
 /// A JS expression yielding the element a locator names, or throwing. Finds as
@@ -411,28 +453,10 @@ impl Controller for ChromeController {
         if self.realistic.is_some() {
             return self.realistic_click(loc).await;
         }
-        // the press sequence, not el.click(): an SVG element has no click()
-        let c = agent_controller_core::dom::click_el_js();
-        let js = match loc {
-            Locator::Ref(r) => format!(
-                "(() => {{ const el=document.querySelector('[data-abf-ref=\"{r}\"]'); if(!el) throw new Error('no element @{r}'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} {c}(el); return true; }})()"
-            ),
-            Locator::Css(s) => format!(
-                "(() => {{ const el=document.querySelector({sel}); if(!el) throw new Error('no element'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} {c}(el); return true; }})()",
-                sel = js_str(s)
-            ),
-            Locator::Label(s) | Locator::Text(s) => format!(
-                "(() => {{ const t={needle}.toLowerCase(); const el=[...document.querySelectorAll('a,button,input,select,textarea,[role],[onclick],summary')].find(e => ((e.innerText||e.value||e.getAttribute('aria-label')||'').trim().toLowerCase().includes(t)) && e.getBoundingClientRect().width>0); if(!el) throw new Error('no element with text'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} {c}(el); return true; }})()",
-                needle = js_str(&s.to_lowercase())
-            ),
-            Locator::Role { role, name } => format!(
-                "(() => {{ const role={r}; const nm={n}; const el=[...document.querySelectorAll('[role],a,button,input,select,textarea')].find(e => ((e.getAttribute('role')||e.tagName.toLowerCase())===role) && (!nm || ((e.innerText||e.value||e.getAttribute('aria-label')||'').toLowerCase().includes(nm)))); if(!el) throw new Error('no matching role'); el.scrollIntoView({{block:'center'}}); {c}(el); return true; }})()",
-                r = js_str(role),
-                n = js_str(&name.clone().unwrap_or_default().to_lowercase())
-            ),
-            Locator::Point { x, y } => return self.click_point(*x, *y).await,
-        };
-        self.eval(&js).await.map(|_| ())
+        // Trusted input, fast: one evaluate finds, checks and hit-tests the
+        // target; then three Input events at that point. No waits.
+        let t = self.click_target(loc).await?;
+        self.press_at(t.x, t.y).await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -910,14 +934,137 @@ mod click_tests {
     fn no_browser_backend_clicks_with_el_click() {
         // el.click() is HTML-only: on an SVG element it threw
         // "el.click is not a function"
+        let needle = ["el", ".click()"].concat();
+        let shared = ["dom::", "click_el_js()"].concat();
         for (name, src) in [
-            ("chrome", include_str!("lib.rs")),
             ("firefox", include_str!("../../firefox/src/lib.rs")),
             ("safari", include_str!("../../safari/src/lib.rs")),
         ] {
-            let needle = ["el", ".click()"].concat();
             assert!(!src.contains(&needle), "{name} still calls {needle}");
-            assert!(src.contains("dom::click_el_js()"), "{name} uses the shared press sequence");
+            assert!(src.contains(&shared), "{name} uses the shared press sequence");
         }
+        // chrome has trusted input, so it never dispatches a script event
+        let chrome = include_str!("lib.rs");
+        assert!(!chrome.contains(&needle), "chrome still calls {needle}");
+        assert!(!chrome.contains(&shared), "chrome clicks with untrusted script events");
+    }
+
+    #[test]
+    fn every_chrome_click_kind_is_trusted_input_at_a_hit_tested_point() {
+        // instant click: one evaluate (click_target), then Input events only
+        let src = include_str!("lib.rs");
+        let start = src.find(["async fn ", "click(&self, loc: &Locator)"].concat().as_str()).unwrap();
+        let body = &src[start..start + src[start..].find("\n    }\n").unwrap()];
+        assert!(body.contains("self.click_target(loc).await?"));
+        assert!(body.contains("self.press_at(t.x, t.y).await"));
+        assert!(!body.contains("sleep"), "no waits in an instant click");
+        assert!(!body.contains("match loc"), "no locator kind takes another path");
+        for loc in [
+            Locator::Ref("e3".into()),
+            Locator::Css("svg circle".into()),
+            Locator::Label("Save".into()),
+            Locator::Role { role: "button".into(), name: None },
+        ] {
+            let js = click_target_js(&loc).unwrap();
+            assert!(js.contains("behavior: 'instant'"), "{loc:?}: scrolled without animation");
+            assert!(js.contains("document.elementFromPoint(x, y)"), "{loc:?}: hit-tested");
+            assert!(js.contains("n.parentNode || n.host"), "{loc:?}: a hit inside it counts");
+            assert!(js.contains("r.width * fx") && js.contains("[0.5, 0.5]"), "{loc:?}: centre first");
+            assert!(js.contains("target is covered by "));
+            assert!(!js.contains(".click()") && !js.contains("dispatchEvent"), "{loc:?}: no script event");
+        }
+        let pt = click_target_js(&Locator::Point { x: 30.0, y: 40.0 }).unwrap();
+        assert!(pt.contains("const el = hit(30, 40)") && pt.contains("return { x: 30, y: 40 }"));
+        assert!(pt.contains("no element at point (30,40)"));
+        assert!(click_target_js(&Locator::Ref("e1'); alert(1); ('".into())).is_err());
+    }
+
+    #[test]
+    fn an_aria_disabled_or_disabled_target_fails_clearly_never_silently() {
+        for loc in [
+            Locator::Label("Delete".into()),
+            Locator::Ref("e4".into()),
+            Locator::Point { x: 5.0, y: 5.0 },
+        ] {
+            let js = click_target_js(&loc).unwrap();
+            assert!(js.contains("closest('[aria-disabled=\"true\"]')"), "{loc:?}");
+            assert!(js.contains("'target is aria-disabled'"), "{loc:?}");
+            assert!(js.contains("matches(':disabled')") && js.contains("'target is disabled'"));
+            // checked before anything is pressed
+            assert!(js.find("off(el)").unwrap() < js.rfind("return {").unwrap());
+        }
+    }
+}
+
+/// The click against real Chrome: trusted events, on HTML and SVG, every
+/// locator kind, timed; an aria-disabled target refused. Starts a headless
+/// Chrome, so it is ignored by default. Run it alone (the fake-Chrome test
+/// sets CHROME_BIN): `AC_REAL_CHROME=1 cargo test -p agent-controller-chrome
+/// real_chrome -- --ignored --nocapture`.
+#[cfg(all(test, unix))]
+mod real_chrome_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    #[ignore = "starts a real headless Chrome; AC_REAL_CHROME=1 and --ignored"]
+    async fn real_chrome_clicks_are_trusted_fast_and_reach_svg() {
+        if std::env::var("AC_REAL_CHROME").as_deref() != Ok("1") {
+            eprintln!("skipped: set AC_REAL_CHROME=1");
+            return;
+        }
+        let name = format!("ac-click-{}", std::process::id());
+        let home = std::env::temp_dir().join(&name);
+        let _ = std::fs::remove_dir_all(&home);
+        let store = SessionStore::with_home(&home);
+        let mut rec = SessionRecord::new(format!("chrome/{name}"), Backend::Chrome, &name);
+        let opts = Options {
+            session: Some(name.clone()),
+            launch: LaunchConfig { headless: Some(true), ..Default::default() },
+            ..Default::default()
+        };
+        let ctl = ChromeFactory.open(&mut rec, &store, &opts).await.expect("launch");
+        // only the Chrome this test launched is stopped
+        struct Kill(Vec<u32>);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::process::Command::new("kill").arg(p.to_string()).status();
+                }
+            }
+        }
+        let _kill = Kill(rec.runtime.pids.iter().map(|p| *p as u32).collect());
+        ctl.navigate("about:blank").await.unwrap();
+        let page = ChromeController {
+            cdp: CdpClient::connect(rec.runtime.endpoint.as_deref().unwrap()).await.unwrap(),
+            target: name.clone(),
+            realistic: None,
+        };
+        page.eval(r#"document.body.innerHTML = '<button id="b">Go</button> <svg width="120" height="120"><circle id="c" cx="60" cy="60" r="50"/></svg> <button id="d" aria-disabled="true">Gone</button>'; window.__log = []; for (const id of ['b', 'c', 'd']) document.getElementById(id).addEventListener('click', e => __log.push([id, e.isTrusted])); true"#).await.unwrap();
+        let snap = ctl.snapshot().await.unwrap();
+        let go = snap.elements.iter().find(|e| e.label.as_deref() == Some("Go")).expect("Go in the snapshot");
+        let circle = page.eval("(() => { const r = document.getElementById('c').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()").await.unwrap();
+        let (cx, cy) = (circle[0].as_f64().unwrap(), circle[1].as_f64().unwrap());
+        let clicks = [
+            ("ref", Locator::Ref(go.r#ref.clone()), "b"),
+            ("css html", Locator::Css("#b".into()), "b"),
+            ("label", Locator::Label("Go".into()), "b"),
+            ("css svg", Locator::Css("#c".into()), "c"),
+            ("point svg", Locator::Point { x: cx, y: cy }, "c"),
+        ];
+        let mut want = Vec::new();
+        for (what, loc, id) in &clicks {
+            let t = Instant::now();
+            ctl.click(loc).await.unwrap_or_else(|e| panic!("{what}: {e}"));
+            let ms = t.elapsed().as_millis();
+            eprintln!("click {what}: {ms} ms");
+            assert!(ms < 300, "click {what} took {ms} ms");
+            want.push(serde_json::json!([id, true]));
+        }
+        let e = ctl.click(&Locator::Label("Gone".into())).await.unwrap_err().to_string();
+        assert!(e.contains("target is aria-disabled"), "{e}");
+        let log = page.eval("__log").await.unwrap();
+        assert_eq!(log, serde_json::Value::Array(want), "each click once, trusted; none on the disabled one");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
