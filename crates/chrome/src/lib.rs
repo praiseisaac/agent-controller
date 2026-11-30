@@ -202,6 +202,21 @@ impl ChromeController {
         Ok(())
     }
 
+    /// A click at a viewport point: real mouse input through CDP, so whatever
+    /// is drawn there (HTML, SVG, a canvas) takes it as a person's press.
+    async fn click_point(&self, x: f64, y: f64) -> Result<()> {
+        let hit = self
+            .eval(&format!("document.elementFromPoint({x},{y}) !== null"))
+            .await?;
+        if hit != json!(true) {
+            return Err(anyhow!("no element at point ({x},{y})"));
+        }
+        for ev in point_click_events(x, y) {
+            self.send("Input.dispatchMouseEvent", ev).await?;
+        }
+        Ok(())
+    }
+
     /// A person's click: find the element, glide to a point near its centre,
     /// wait a beat, press and release there.
     async fn realistic_click(&self, loc: &Locator) -> Result<()> {
@@ -287,6 +302,16 @@ fn locate_box_js(loc: &Locator) -> Result<String> {
     Ok(format!(
         "(async () => {{ const el = {find}; el.scrollIntoView({{block:'center'}}); await new Promise(r => requestAnimationFrame(() => r())); const b = el.getBoundingClientRect(); return {{ x: b.left, y: b.top, w: b.width, h: b.height }}; }})()"
     ))
+}
+
+/// The CDP `Input.dispatchMouseEvent` calls for a left click at `(x, y)`:
+/// move there, press, release.
+fn point_click_events(x: f64, y: f64) -> Vec<serde_json::Value> {
+    vec![
+        json!({ "type": "mouseMoved", "x": x, "y": y }),
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1 }),
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1 }),
+    ]
 }
 
 /// A JS expression yielding the element a locator names, or throwing. Finds as
@@ -386,26 +411,26 @@ impl Controller for ChromeController {
         if self.realistic.is_some() {
             return self.realistic_click(loc).await;
         }
+        // the press sequence, not el.click(): an SVG element has no click()
+        let c = agent_controller_core::dom::click_el_js();
         let js = match loc {
             Locator::Ref(r) => format!(
-                "(() => {{ const el=document.querySelector('[data-abf-ref=\"{r}\"]'); if(!el) throw new Error('no element @{r}'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} el.click(); return true; }})()"
+                "(() => {{ const el=document.querySelector('[data-abf-ref=\"{r}\"]'); if(!el) throw new Error('no element @{r}'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} {c}(el); return true; }})()"
             ),
             Locator::Css(s) => format!(
-                "(() => {{ const el=document.querySelector({sel}); if(!el) throw new Error('no element'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} el.click(); return true; }})()",
+                "(() => {{ const el=document.querySelector({sel}); if(!el) throw new Error('no element'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} {c}(el); return true; }})()",
                 sel = js_str(s)
             ),
             Locator::Label(s) | Locator::Text(s) => format!(
-                "(() => {{ const t={needle}.toLowerCase(); const el=[...document.querySelectorAll('a,button,input,select,textarea,[role],[onclick],summary')].find(e => ((e.innerText||e.value||e.getAttribute('aria-label')||'').trim().toLowerCase().includes(t)) && e.getBoundingClientRect().width>0); if(!el) throw new Error('no element with text'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} el.click(); return true; }})()",
+                "(() => {{ const t={needle}.toLowerCase(); const el=[...document.querySelectorAll('a,button,input,select,textarea,[role],[onclick],summary')].find(e => ((e.innerText||e.value||e.getAttribute('aria-label')||'').trim().toLowerCase().includes(t)) && e.getBoundingClientRect().width>0); if(!el) throw new Error('no element with text'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} {c}(el); return true; }})()",
                 needle = js_str(&s.to_lowercase())
             ),
             Locator::Role { role, name } => format!(
-                "(() => {{ const role={r}; const nm={n}; const el=[...document.querySelectorAll('[role],a,button,input,select,textarea')].find(e => ((e.getAttribute('role')||e.tagName.toLowerCase())===role) && (!nm || ((e.innerText||e.value||e.getAttribute('aria-label')||'').toLowerCase().includes(nm)))); if(!el) throw new Error('no matching role'); el.scrollIntoView({{block:'center'}}); el.click(); return true; }})()",
+                "(() => {{ const role={r}; const nm={n}; const el=[...document.querySelectorAll('[role],a,button,input,select,textarea')].find(e => ((e.getAttribute('role')||e.tagName.toLowerCase())===role) && (!nm || ((e.innerText||e.value||e.getAttribute('aria-label')||'').toLowerCase().includes(nm)))); if(!el) throw new Error('no matching role'); el.scrollIntoView({{block:'center'}}); {c}(el); return true; }})()",
                 r = js_str(role),
                 n = js_str(&name.clone().unwrap_or_default().to_lowercase())
             ),
-            Locator::Point { x, y } => format!(
-                "(() => {{ const el=document.elementFromPoint({x},{y}); if(!el) throw new Error('no element at point'); el.click(); return true; }})()"
-            ),
+            Locator::Point { x, y } => return self.click_point(*x, *y).await,
         };
         self.eval(&js).await.map(|_| ())
     }
@@ -860,5 +885,39 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert!(e.contains("Chrome exited") && e.contains(&port2.to_string()), "{e}");
         std::env::remove_var("CHROME_BIN");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+
+    #[test]
+    fn a_point_click_is_real_mouse_input_move_press_release() {
+        let ev = point_click_events(12.5, 40.0);
+        let kinds: Vec<&str> = ev.iter().map(|e| e["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["mouseMoved", "mousePressed", "mouseReleased"]);
+        for e in &ev {
+            assert_eq!((e["x"].as_f64(), e["y"].as_f64()), (Some(12.5), Some(40.0)));
+        }
+        for e in &ev[1..] {
+            assert_eq!(e["button"], "left");
+            assert_eq!(e["clickCount"], 1);
+        }
+    }
+
+    #[test]
+    fn no_browser_backend_clicks_with_el_click() {
+        // el.click() is HTML-only: on an SVG element it threw
+        // "el.click is not a function"
+        for (name, src) in [
+            ("chrome", include_str!("lib.rs")),
+            ("firefox", include_str!("../../firefox/src/lib.rs")),
+            ("safari", include_str!("../../safari/src/lib.rs")),
+        ] {
+            let needle = ["el", ".click()"].concat();
+            assert!(!src.contains(&needle), "{name} still calls {needle}");
+            assert!(src.contains("dom::click_el_js()"), "{name} uses the shared press sequence");
+        }
     }
 }

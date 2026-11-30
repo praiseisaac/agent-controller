@@ -30,6 +30,17 @@ The running binary reports its version with `agent-controller --version`
   opened. Other backends report `select: false` and return an error.
 
 ### Fixed
+- **A click works on an SVG element.** `click @ref`, `css:`, a label or a role
+  threw `el.click is not a function` on an SVG `<path>`, `<circle>` or `<g>`
+  (`click()` exists only on HTML elements), in chrome, firefox and safari.
+  A click now dispatches the press sequence a person's makes — `pointerdown`,
+  `mousedown`, `pointerup`, `mouseup`, `click`, bubbling and composed, with
+  `clientX/Y` at the element's centre — so HTML and SVG both take it, and a
+  dispatched `click` still follows a link or toggles a checkbox. A cancelled
+  `pointerdown` drops the mouse events, as in a browser. On chrome a
+  `click (x,y)` is now real mouse input (`Input.dispatchMouseEvent`: move,
+  press, release) at that point; firefox and safari dispatch the same sequence
+  on the element there. The shared JS is `agent_controller_core::dom`.
 - **Chrome: a session never drives another program's browser.** A session's
   DevTools port is a hash of its name into 9400–9499, so two names can share
   one, and `open` reused whatever answered `/json/version` there. Now a port is
