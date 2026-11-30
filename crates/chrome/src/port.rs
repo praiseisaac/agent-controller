@@ -17,7 +17,9 @@
 //! - anything else is **held** and skipped, never connected to or touched.
 //!
 //! At launch, the endpoint counts as up only when the process listening on the
-//! port is the Chrome just spawned ([`launched_owns`]).
+//! port is the Chrome just spawned ([`launched_owns`]); when that cannot be
+//! read (no `lsof`), the launch fails closed. `lsof` and `ps` run by absolute
+//! path only ([`LSOF_PATHS`], [`PS_PATHS`]), never looked up on `PATH`.
 //!
 //! No proof reads Chrome's `DevToolsActivePort` file: Chrome 158 does not write
 //! it when given a fixed `--remote-debugging-port`.
@@ -85,18 +87,30 @@ pub fn owns_recorded(recorded: Option<&str>, browser_ws: &str) -> bool {
 
 /// A process's command line runs with exactly this `--user-data-dir`.
 pub fn argv_names_profile(args: &str, profile_dir: &Path) -> bool {
-    !args.contains(" --type=") && user_data_dir(args).is_some_and(|d| Path::new(d) == profile_dir)
+    check_profile_dir(profile_dir).is_ok()
+        && !args.contains(" --type=")
+        && user_data_dir(args).is_some_and(|d| Path::new(d) == profile_dir)
 }
 
-/// At launch: is the endpoint that answered the Chrome just spawned? Yes when
-/// the port's listener is `child`; no when it is another pid. When the listener
-/// cannot be read (no `lsof`), the port was free before the launch, so it is
-/// ours while `child` still runs.
-pub fn launched_owns(listener: Option<u32>, child: u32, child_alive: bool) -> bool {
-    match listener {
-        Some(pid) => pid == child,
-        None => child_alive,
+/// A profile folder this backend can launch and prove: none whose path holds
+/// ` --`, where reading `--user-data-dir=` back off a command line would stop.
+pub fn check_profile_dir(profile_dir: &Path) -> Result<(), String> {
+    let s = profile_dir.to_string_lossy();
+    if s.contains(" --") {
+        Err(format!(
+            "the profile folder {} holds \" --\", which a command line cannot carry unambiguously; rename the session",
+            short_profile(&s)
+        ))
+    } else {
+        Ok(())
     }
+}
+
+/// At launch: is the endpoint that answered the Chrome just spawned? Only when
+/// the port's listener is `child`. A listener that cannot be read is not proof:
+/// another program may have bound the port after it was found free.
+pub fn launched_owns(listener: Option<u32>, child: u32) -> bool {
+    listener == Some(child)
 }
 
 /// The state of a port, given the `webSocketDebuggerUrl` of a DevTools
@@ -133,21 +147,48 @@ pub fn is_free(port: u16) -> bool {
     TcpListener::bind(addr).is_ok()
 }
 
-/// The pid listening on TCP `port` (`lsof`), if it can be read. Read only.
-pub fn listener_pid(port: u16) -> Option<u32> {
-    let out = std::process::Command::new("lsof")
+/// Where `lsof` may be, tried in order (macOS, then Linux). Never `PATH`.
+pub const LSOF_PATHS: &[&str] = &["/usr/sbin/lsof", "/usr/bin/lsof"];
+/// Where `ps` may be, tried in order. Never `PATH`.
+pub const PS_PATHS: &[&str] = &["/bin/ps", "/usr/bin/ps"];
+
+/// The first of `paths` that `exists` accepts.
+pub fn first_existing(
+    paths: &[&'static str],
+    exists: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    paths.iter().copied().find(|p| exists(p))
+}
+
+/// `lsof`'s absolute path on this machine, if it has one.
+pub fn lsof_path() -> Option<&'static str> {
+    first_existing(LSOF_PATHS, |p| Path::new(p).is_file())
+}
+
+/// `lsof -F pc` for the listener on TCP `port`, if `lsof` exists. Read only.
+fn lsof_listen(port: u16) -> Option<String> {
+    let out = std::process::Command::new(lsof_path()?)
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    parse_lsof(&String::from_utf8_lossy(&out.stdout)).map(|(pid, _)| pid)
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// A pid's command line (`ps`), or "" when it cannot be read. Read only.
+/// The pid listening on TCP `port` (`lsof`), if it can be read. Read only.
+pub fn listener_pid(port: u16) -> Option<u32> {
+    parse_lsof(&lsof_listen(port)?).map(|(pid, _)| pid)
+}
+
+/// A pid's whole command line (`ps -ww`, never cut at a width), or "" when it
+/// cannot be read. Read only.
 pub fn args_of(pid: u32) -> String {
-    std::process::Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
+    let Some(ps) = first_existing(PS_PATHS, |p| Path::new(p).is_file()) else {
+        return String::new();
+    };
+    std::process::Command::new(ps)
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -220,13 +261,7 @@ pub fn short_profile_under(dir: &str, home: Option<&str>) -> String {
 /// Who listens on `port`, in words — "pid 16075 (Google Chrome, profile
 /// …/ad-moodboard/profile)" — best effort, read only: `lsof` and `ps`, nothing is signalled.
 pub fn holder(port: u16) -> Option<String> {
-    let out = std::process::Command::new("lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let (pid, cmd) = parse_lsof(&String::from_utf8_lossy(&out.stdout))?;
+    let (pid, cmd) = parse_lsof(&lsof_listen(port)?)?;
     let args = args_of(pid);
     let mut what = vec![];
     if !cmd.is_empty() {
@@ -313,12 +348,41 @@ mod tests {
 
     #[test]
     fn at_launch_the_endpoint_is_ours_only_when_our_child_listens() {
-        assert!(launched_owns(Some(812), 812, true));
+        assert!(launched_owns(Some(812), 812));
         // another program answered on the port: never taken for ours
-        assert!(!launched_owns(Some(16075), 812, true));
-        // no lsof: the port was free before the launch, so ours while the child runs
-        assert!(launched_owns(None, 812, true));
-        assert!(!launched_owns(None, 812, false));
+        assert!(!launched_owns(Some(16075), 812));
+        // the listener cannot be read: not proof, even with our child alive
+        assert!(!launched_owns(None, 812));
+    }
+
+    #[test]
+    fn lsof_and_ps_run_by_absolute_path_only() {
+        assert!(LSOF_PATHS
+            .iter()
+            .chain(PS_PATHS)
+            .all(|p| p.starts_with('/')));
+        assert_eq!(
+            first_existing(LSOF_PATHS, |p| p == "/usr/bin/lsof"),
+            Some("/usr/bin/lsof")
+        );
+        assert_eq!(first_existing(LSOF_PATHS, |_| true), Some("/usr/sbin/lsof"));
+        assert_eq!(first_existing(LSOF_PATHS, |_| false), None);
+        // no bare name is ever spawned
+        let src = include_str!("port.rs");
+        assert!(!src.contains(concat!("Command::new(", "\"lsof\")")));
+        assert!(!src.contains(concat!("Command::new(", "\"ps\")")));
+    }
+
+    #[test]
+    fn a_profile_folder_holding_space_dash_dash_is_refused() {
+        let bad =
+            Path::new("/u/.agent-controller/sessions/chrome/x --remote-allow-origins=*/profile");
+        assert!(check_profile_dir(bad).unwrap_err().contains("\" --\""));
+        assert!(check_profile_dir(Path::new("/u/a b/profile")).is_ok());
+        assert!(check_profile_dir(Path::new("/u/a--b/profile")).is_ok());
+        // and argv never proves one: user_data_dir would stop at the " --"
+        let argv = format!("/A/Chrome --user-data-dir={} --no-first-run", bad.display());
+        assert!(!argv_names_profile(&argv, bad));
     }
 
     #[test]
