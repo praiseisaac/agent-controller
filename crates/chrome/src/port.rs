@@ -7,12 +7,20 @@
 //! its own and never got one of its own.
 //!
 //! Now a port is used only when it is provably this session's Chrome, or free:
-//! - **this session's**: the profile's `DevToolsActivePort` file (Chrome writes
-//!   the port and its browser target path there) names this port, and the
-//!   browser answering on it reports that same browser target path;
+//! - **this session's**: the browser answering `/json/version` reports the
+//!   browser target path (`/devtools/browser/<id>`, new at every launch) this
+//!   session recorded when it launched (`config.browser`), or else the process
+//!   listening on the port runs with this session's `--user-data-dir` (a
+//!   session recorded before `config.browser` existed);
 //! - **free**: nothing accepts a connection on 127.0.0.1:port and it can be
 //!   bound;
 //! - anything else is **held** and skipped, never connected to or touched.
+//!
+//! At launch, the endpoint counts as up only when the process listening on the
+//! port is the Chrome just spawned ([`launched_owns`]).
+//!
+//! No proof reads Chrome's `DevToolsActivePort` file: Chrome 158 does not write
+//! it when given a fixed `--remote-debugging-port`.
 //!
 //! The port a session launched on is recorded (`config.port`) and tried first
 //! next time, so a session that moved off its hashed port stays where it went.
@@ -59,36 +67,55 @@ pub fn candidates(recorded: Option<u16>, hashed: u16) -> Vec<u16> {
     out
 }
 
-/// Does the browser answering on `port` with `browser_ws` (its `/json/version`
-/// `webSocketDebuggerUrl`) belong to the profile whose `DevToolsActivePort`
-/// file reads `active_port_file`? The file's first line is the port, its second
-/// the browser target's path (`/devtools/browser/<id>`, unique per launch).
-pub fn owns(active_port_file: &str, port: u16, browser_ws: &str) -> bool {
-    let mut lines = active_port_file.lines().map(str::trim);
-    let Some(file_port) = lines.next().and_then(|l| l.parse::<u16>().ok()) else {
-        return false;
-    };
-    let Some(target) = lines.next().filter(|l| l.starts_with("/devtools/browser/")) else {
-        return false;
-    };
-    file_port == port && browser_ws.ends_with(target)
+/// The browser target path of a `/json/version` `webSocketDebuggerUrl`:
+/// `/devtools/browser/<id>`, new at every launch.
+pub fn browser_path(browser_ws: &str) -> Option<&str> {
+    let at = browser_ws.find("/devtools/browser/")?;
+    let path = &browser_ws[at..];
+    (path.len() > "/devtools/browser/".len()).then_some(path)
 }
 
-/// The state of `port`, given what answers there (`browser_ws`: the
-/// `webSocketDebuggerUrl` of a DevTools endpoint on it, if one answered), the
-/// profile's `DevToolsActivePort` contents, and whether the port is free.
+/// The browser on the port is the one this session recorded at launch.
+pub fn owns_recorded(recorded: Option<&str>, browser_ws: &str) -> bool {
+    match (recorded, browser_path(browser_ws)) {
+        (Some(r), Some(p)) => r == p,
+        _ => false,
+    }
+}
+
+/// A process's command line runs with exactly this `--user-data-dir`.
+pub fn argv_names_profile(args: &str, profile_dir: &Path) -> bool {
+    !args.contains(" --type=") && user_data_dir(args).is_some_and(|d| Path::new(d) == profile_dir)
+}
+
+/// At launch: is the endpoint that answered the Chrome just spawned? Yes when
+/// the port's listener is `child`; no when it is another pid. When the listener
+/// cannot be read (no `lsof`), the port was free before the launch, so it is
+/// ours while `child` still runs.
+pub fn launched_owns(listener: Option<u32>, child: u32, child_alive: bool) -> bool {
+    match listener {
+        Some(pid) => pid == child,
+        None => child_alive,
+    }
+}
+
+/// The state of a port, given the `webSocketDebuggerUrl` of a DevTools
+/// endpoint answering on it (if one did), whether that browser is this
+/// session's (`owns`), and whether the port is free. `owns` runs only when a
+/// browser answered; `free` only when none did.
 pub fn classify(
-    port: u16,
     browser_ws: Option<&str>,
-    active_port_file: Option<&str>,
+    owns: impl FnOnce(&str) -> bool,
     free: impl FnOnce() -> bool,
 ) -> PortState {
-    if let (Some(ws), Some(file)) = (browser_ws, active_port_file) {
-        if owns(file, port, ws) {
-            return PortState::Ours;
-        }
+    if let Some(ws) = browser_ws {
+        return if owns(ws) {
+            PortState::Ours
+        } else {
+            PortState::Held
+        };
     }
-    if browser_ws.is_none() && free() {
+    if free() {
         PortState::Free
     } else {
         PortState::Held
@@ -106,9 +133,32 @@ pub fn is_free(port: u16) -> bool {
     TcpListener::bind(addr).is_ok()
 }
 
-/// The profile's `DevToolsActivePort` file, if Chrome wrote one.
-pub fn read_active_port(profile_dir: &Path) -> Option<String> {
-    std::fs::read_to_string(profile_dir.join("DevToolsActivePort")).ok()
+/// The pid listening on TCP `port` (`lsof`), if it can be read. Read only.
+pub fn listener_pid(port: u16) -> Option<u32> {
+    let out = std::process::Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    parse_lsof(&String::from_utf8_lossy(&out.stdout)).map(|(pid, _)| pid)
+}
+
+/// A pid's command line (`ps`), or "" when it cannot be read. Read only.
+pub fn args_of(pid: u32) -> String {
+    std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// The process listening on `port` runs with this `--user-data-dir`.
+pub fn listener_has_profile(port: u16, profile_dir: &Path) -> bool {
+    listener_pid(port).is_some_and(|pid| argv_names_profile(&args_of(pid), profile_dir))
 }
 
 /// `lsof -F pc` output → `(pid, command)` of the first process listed.
@@ -177,14 +227,7 @@ pub fn holder(port: u16) -> Option<String> {
         .output()
         .ok()?;
     let (pid, cmd) = parse_lsof(&String::from_utf8_lossy(&out.stdout))?;
-    let args = std::process::Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let args = args_of(pid);
     let mut what = vec![];
     if !cmd.is_empty() {
         what.push(cmd);
@@ -210,8 +253,6 @@ pub fn held_by(port: u16) -> String {
 mod tests {
     use super::*;
 
-    const FILE: &str = "9404\n/devtools/browser/aaaa-1111\n";
-
     #[test]
     fn candidates_start_at_the_recorded_port_then_the_hash_and_wrap_the_range() {
         let c = candidates(None, 9404);
@@ -236,62 +277,76 @@ mod tests {
         assert_eq!(r.len(), 101);
     }
 
+    const OURS: &str = "ws://127.0.0.1:9404/devtools/browser/aaaa-1111";
+    const OTHER: &str = "ws://127.0.0.1:9404/devtools/browser/bbbb-2222";
+
     #[test]
-    fn ownership_needs_the_port_and_the_browser_target_of_this_profile() {
-        assert!(owns(
-            FILE,
-            9404,
-            "ws://127.0.0.1:9404/devtools/browser/aaaa-1111"
+    fn ownership_is_the_browser_target_this_session_recorded_at_launch() {
+        assert_eq!(browser_path(OURS), Some("/devtools/browser/aaaa-1111"));
+        assert_eq!(browser_path("ws://127.0.0.1:9404/devtools/browser/"), None);
+        assert_eq!(browser_path("ws://127.0.0.1:9404/devtools/page/x"), None);
+        let rec = Some("/devtools/browser/aaaa-1111");
+        assert!(owns_recorded(rec, OURS));
+        // another Chrome on the port, or this session's Chrome relaunched by someone else
+        assert!(!owns_recorded(rec, OTHER));
+        // nothing recorded: not proved by the path
+        assert!(!owns_recorded(None, OURS));
+    }
+
+    #[test]
+    fn the_listeners_argv_proves_a_session_recorded_before_config_browser() {
+        let p = Path::new("/u/.agent-controller/sessions/chrome/a/profile");
+        let main = "/A/Google Chrome --remote-debugging-port=9404 --user-data-dir=/u/.agent-controller/sessions/chrome/a/profile --no-first-run";
+        assert!(argv_names_profile(main, p));
+        // another session's profile, a longer path, or a helper process
+        assert!(!argv_names_profile(
+            &main.replace("/a/profile", "/ad-moodboard/profile"),
+            p
         ));
-        // another Chrome on the same port: its browser target differs
-        assert!(!owns(
-            FILE,
-            9404,
-            "ws://127.0.0.1:9404/devtools/browser/bbbb-2222"
+        assert!(!argv_names_profile(
+            &main.replace("/a/profile", "/a/profile2"),
+            p
         ));
-        // the file names another port
-        assert!(!owns(
-            FILE,
-            9405,
-            "ws://127.0.0.1:9405/devtools/browser/aaaa-1111"
-        ));
-        // no file, or one Chrome never finished writing
-        assert!(!owns(
-            "",
-            9404,
-            "ws://127.0.0.1:9404/devtools/browser/aaaa-1111"
-        ));
-        assert!(!owns(
-            "9404\n",
-            9404,
-            "ws://127.0.0.1:9404/devtools/browser/aaaa-1111"
-        ));
-        assert!(!owns("9404\n/json\n", 9404, "ws://127.0.0.1:9404/json"));
+        assert!(!argv_names_profile(&format!("{main} --type=renderer"), p));
+        assert!(!argv_names_profile("", p));
+    }
+
+    #[test]
+    fn at_launch_the_endpoint_is_ours_only_when_our_child_listens() {
+        assert!(launched_owns(Some(812), 812, true));
+        // another program answered on the port: never taken for ours
+        assert!(!launched_owns(Some(16075), 812, true));
+        // no lsof: the port was free before the launch, so ours while the child runs
+        assert!(launched_owns(None, 812, true));
+        assert!(!launched_owns(None, 812, false));
     }
 
     #[test]
     fn another_sessions_chrome_on_the_hashed_port_is_held_not_reused() {
         // The incident: a run's session hashed to 9404 while another profile's
         // Chrome listened there. The old code reused it; now it is skipped.
-        let other = "ws://127.0.0.1:9404/devtools/browser/bbbb-2222";
+        let rec = Some("/devtools/browser/aaaa-1111");
         assert_eq!(
-            classify(9404, Some(other), Some(FILE), || true),
+            classify(Some(OTHER), |ws| owns_recorded(rec, ws), || true),
             PortState::Held
         );
-        // this session has never run: no DevToolsActivePort at all
-        assert_eq!(classify(9404, Some(other), None, || true), PortState::Held);
+        // this session has never run: nothing recorded, the listener not ours
+        assert_eq!(classify(Some(OTHER), |_| false, || true), PortState::Held);
     }
 
     #[test]
     fn this_sessions_chrome_is_reused_and_an_empty_port_is_free() {
-        let ours = "ws://127.0.0.1:9404/devtools/browser/aaaa-1111";
+        let rec = Some("/devtools/browser/aaaa-1111");
         assert_eq!(
-            classify(9404, Some(ours), Some(FILE), || false),
+            classify(Some(OURS), |ws| owns_recorded(rec, ws), || unreachable!()),
             PortState::Ours
         );
-        assert_eq!(classify(9404, None, Some(FILE), || true), PortState::Free);
-        // a stale file from a Chrome that is gone does not make a held port ours
-        assert_eq!(classify(9404, None, Some(FILE), || false), PortState::Held);
+        assert_eq!(classify(None, |_| unreachable!(), || true), PortState::Free);
+        // nothing answers DevTools, but something holds the port
+        assert_eq!(
+            classify(None, |_| unreachable!(), || false),
+            PortState::Held
+        );
     }
 
     #[test]
