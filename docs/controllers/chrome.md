@@ -24,7 +24,6 @@ persistent Chrome process — no daemon. This is the simplest browser backend.
 | Press | `Input.dispatchKeyEvent` (modifier bitmask + key codes) | `src/lib.rs` |
 | Scroll | `Runtime.evaluate` `window.scrollBy` | `src/lib.rs` |
 | Screenshot | `Page.captureScreenshot` → PNG | `src/lib.rs` |
-| Select (native `<select>`) | read the options, pick one in Rust, set `selectedIndex`, fire `input` + `change` | `src/select.rs` |
 
 Chrome is launched in its **own process group** so its many helper processes
 don't keep the launching CLI's pipe/process-group alive.
@@ -39,9 +38,10 @@ don't keep the launching CLI's pipe/process-group alive.
 
 `--session <name>` → isolated profile + a debug port, starting at a hash of the
 name into 9400–9499 (`src/port.rs`). A new invocation reuses the session's own
-Chrome (its profile's `DevToolsActivePort` matches the browser on the port) or
-launches one on the first free port; a port another program holds is skipped.
-The port is kept in `config.port`. `@ref`s are the page's `data-abf-ref` attributes. `runtime.endpoint` is the
+Chrome — it reports the browser target recorded at launch (`config.browser`), or
+its listener runs with the session's `--user-data-dir` — or launches one on the
+first free port; a port another program holds is skipped. The port is kept in
+`config.port`. `@ref`s are the page's `data-abf-ref` attributes. `runtime.endpoint` is the
 page WebSocket URL.
 
 ## Launch settings
@@ -111,19 +111,3 @@ agent-controller --backend chrome --session work use github.com
   so it won't touch your normal browsing session.
 - Network interception (`Network.*`) is available in CDP but not yet exposed as a
   `Controller` verb.
-
-## Native `<select>`
-
-A `<select>`'s option list is drawn by the browser outside the page, so a click
-opens it but nothing can pick from it afterwards. `select` never opens it:
-
-```sh
-agent-controller --backend chrome select @e7 dark        # by value
-agent-controller --backend chrome select css:#theme "Dark mode"   # by label
-```
-
-The choice is matched by exact value, then exact label, then either ignoring
-case; an ambiguous or unknown choice fails, listing the options, and a disabled
-option is refused. A `<label>` locator selects its control. The page gets
-`input` then `change`, bubbling. In a realistic session the pointer glides to
-the select first; nothing is pressed.

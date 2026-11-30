@@ -627,9 +627,21 @@ impl BackendFactory for ChromeFactory {
             .get("port")
             .and_then(|p| p.as_u64())
             .and_then(|p| u16::try_from(p).ok());
+        // The browser target this session's Chrome reported when it launched.
+        let recorded_browser = rec
+            .config
+            .get("browser")
+            .and_then(|b| b.as_str())
+            .map(str::to_string);
         // Reuse this session's own running Chrome, else launch on a free port.
         // A port another program holds is skipped, never connected to.
-        let (port, running) = choose_port(recorded, port_for(&name), &profile_dir).await?;
+        let (port, running) = choose_port(
+            recorded,
+            port_for(&name),
+            &profile_dir,
+            recorded_browser.as_deref(),
+        )
+        .await?;
         let pid = if running {
             None
         } else {
@@ -656,7 +668,13 @@ impl BackendFactory for ChromeFactory {
         } else {
             serde_json::to_value(&opts.launch).unwrap_or(serde_json::Value::Null)
         };
-        rec.config = json!({ "port": port, "launch": launched_with });
+        // Record the browser target the Chrome on the port reports now (new at
+        // every launch): the next call proves its Chrome is this one by it.
+        let browser = launch::browser_ws(port)
+            .await
+            .and_then(|w| port::browser_path(&w).map(str::to_string))
+            .or(recorded_browser);
+        rec.config = json!({ "port": port, "launch": launched_with, "browser": browser });
         let realistic =
             if realistic::enabled(std::env::var(realistic::ENV_REALISTIC).ok().as_deref()) {
                 let seed =
@@ -679,19 +697,23 @@ impl BackendFactory for ChromeFactory {
 }
 
 /// The port this session uses, and whether its Chrome already runs there:
-/// the first candidate (`port::candidates`) that is this profile's Chrome or
+/// the first candidate (`port::candidates`) that is this session's Chrome (it
+/// reports `recorded_browser`, or its listener runs with `profile_dir`) or is
 /// free. Ports held by anything else are skipped and named in the error when
 /// none is left.
 async fn choose_port(
     recorded: Option<u16>,
     hashed: u16,
     profile_dir: &std::path::Path,
+    recorded_browser: Option<&str>,
 ) -> Result<(u16, bool)> {
-    let file = port::read_active_port(profile_dir);
     let mut held = vec![];
     for p in port::candidates(recorded, hashed) {
         let ws = launch::browser_ws(p).await;
-        match port::classify(p, ws.as_deref(), file.as_deref(), || port::is_free(p)) {
+        let owns = |w: &str| {
+            port::owns_recorded(recorded_browser, w) || port::listener_has_profile(p, profile_dir)
+        };
+        match port::classify(ws.as_deref(), owns, || port::is_free(p)) {
             port::PortState::Ours => return Ok((p, true)),
             port::PortState::Free => return Ok((p, false)),
             port::PortState::Held => held.push(p),
@@ -732,4 +754,105 @@ async fn set_window_bounds(cdp: &CdpClient, launch: &LaunchConfig) -> Result<()>
     .await
     .map_err(|e| anyhow!("sizing Chrome window: {e}"))?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod fake_chrome_tests {
+    //! The launch and reuse paths against a fake Chrome: a script that answers
+    //! `/json/version` on its `--remote-debugging-port` and, like Chrome 158
+    //! with a fixed port, writes no `DevToolsActivePort`. No real Chrome runs.
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+
+    /// Kills the fake when the test ends, failed or not.
+    struct Kill(u32);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("kill").arg(self.0.to_string()).status();
+        }
+    }
+
+    const FAKE: &str = r##"#!/bin/sh
+exec python3 -c '
+import sys, json, http.server
+port = int([a for a in sys.argv if a.startswith("--remote-debugging-port=")][0].split("=")[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        b = json.dumps({"Browser": "Fake/158", "webSocketDebuggerUrl": "ws://127.0.0.1:%d/devtools/browser/fake-%d" % (port, port)}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b)
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+' "$@"
+"##;
+
+    fn free_port() -> u16 {
+        let l = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let f = dir.join(name);
+        std::fs::write(&f, body).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        f
+    }
+
+    // One test, so CHROME_BIN is never set by two at once.
+    #[tokio::test]
+    async fn a_chrome_that_writes_no_devtoolsactiveport_launches_and_is_reused() {
+        if std::process::Command::new("python3").arg("-V").output().is_err() {
+            eprintln!("skipped: no python3 for the fake Chrome");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ac-fake-chrome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = dir.join("a").join("profile");
+
+        // launch: the port is free, the fake comes up, its listener is our child
+        std::env::set_var("CHROME_BIN", script(&dir, "fake-chrome", FAKE));
+        let port = free_port();
+        assert_eq!(choose_port(Some(port), port, &profile, None).await.unwrap(), (port, false));
+        let pid = launch::launch(port, profile.clone(), &LaunchConfig::default())
+            .await
+            .expect("a Chrome that writes no DevToolsActivePort still launches")
+            .expect("its pid");
+        let _kill = Kill(pid);
+        assert!(!profile.join("DevToolsActivePort").exists());
+
+        // reuse: the browser target recorded at launch proves it is ours
+        let ws = launch::browser_ws(port).await.expect("the fake answers");
+        let recorded = port::browser_path(&ws).map(str::to_string);
+        assert_eq!(recorded.as_deref(), Some(format!("/devtools/browser/fake-{port}").as_str()));
+        assert_eq!(
+            choose_port(Some(port), port, &profile, recorded.as_deref()).await.unwrap(),
+            (port, true)
+        );
+        // a session recorded before config.browser: its listener's argv names the profile
+        if port::listener_pid(port).is_some() {
+            assert_eq!(choose_port(Some(port), port, &profile, None).await.unwrap(), (port, true));
+        }
+        // another session (another profile, another recorded browser) never reuses it
+        let other = dir.join("b").join("profile");
+        let (p, running) = choose_port(Some(port), port, &other, Some("/devtools/browser/x"))
+            .await
+            .unwrap();
+        assert!(p != port && !running, "port {port} held by another session's Chrome is skipped");
+
+        // a Chrome that exits at once fails fast, naming the port
+        std::env::set_var("CHROME_BIN", script(&dir, "exits", "#!/bin/sh\nexit 3\n"));
+        let port2 = free_port();
+        let e = launch::launch(port2, dir.join("c").join("profile"), &LaunchConfig::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("Chrome exited") && e.contains(&port2.to_string()), "{e}");
+        std::env::remove_var("CHROME_BIN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
