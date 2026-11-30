@@ -591,6 +591,7 @@ impl BackendFactory for ChromeFactory {
     ) -> Result<Box<dyn Controller>> {
         let name = rec.target.clone();
         let profile_dir = store.paths(&rec.id)?.dir.join("profile");
+        port::check_profile_dir(&profile_dir).map_err(|e| anyhow!(e))?;
         let recorded = rec
             .config
             .get("port")
@@ -778,6 +779,10 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             eprintln!("skipped: no python3 for the fake Chrome");
             return;
         }
+        if port::lsof_path().is_none() {
+            eprintln!("skipped: no lsof, so launch fails closed (by design)");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("ac-fake-chrome-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -803,9 +808,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             (port, true)
         );
         // a session recorded before config.browser: its listener's argv names the profile
-        if port::listener_pid(port).is_some() {
-            assert_eq!(choose_port(Some(port), port, &profile, None).await.unwrap(), (port, true));
-        }
+        assert_eq!(choose_port(Some(port), port, &profile, None).await.unwrap(), (port, true));
         // another session (another profile, another recorded browser) never reuses it
         let other = dir.join("b").join("profile");
         let (p, running) = choose_port(Some(port), port, &other, Some("/devtools/browser/x"))

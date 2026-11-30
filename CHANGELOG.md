@@ -17,7 +17,9 @@ The running binary reports its version with `agent-controller --version`
   session recorded at launch (`config.browser`), or the port's listener runs
   with the session's `--user-data-dir`; a port anything else holds is skipped
   (the next one in the range is tried) and never connected to. At launch the
-  endpoint counts only when the port's listener is the Chrome just spawned.
+  endpoint counts only when the port's listener is the Chrome just spawned;
+  with no `lsof` to read it, the launch fails closed. `lsof` and `ps -ww` run
+  by absolute path only, and a profile folder holding ` --` is refused.
   Nothing reads `DevToolsActivePort`, which Chrome 158 does not write for a
   fixed `--remote-debugging-port`. The port a session launched on is kept in
   `config.port` and tried first next time. A launch whose Chrome exits, or
