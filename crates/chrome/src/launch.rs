@@ -61,6 +61,15 @@ pub fn find_chrome() -> Option<String> {
 pub async fn launch(port: u16, profile_dir: PathBuf, launch: &LaunchConfig) -> Result<Option<u32>> {
     let bin = find_chrome()
         .ok_or_else(|| anyhow!("Chrome not found. Set $CHROME_BIN or install Google Chrome."))?;
+    crate::port::check_profile_dir(&profile_dir).map_err(|e| anyhow!(e))?;
+    // Fail closed before anything starts: without lsof, the launched Chrome
+    // cannot be told from another program that binds the port first.
+    if crate::port::lsof_path().is_none() {
+        return Err(anyhow!(
+            "cannot prove a launched Chrome is this session's: no lsof at {}",
+            crate::port::LSOF_PATHS.join(" or ")
+        ));
+    }
     std::fs::create_dir_all(&profile_dir).ok();
 
     let (w, h) = launch.window_size();
@@ -94,14 +103,13 @@ pub async fn launch(port: u16, profile_dir: PathBuf, launch: &LaunchConfig) -> R
     for _ in 0..100 {
         if browser_ws(port).await.is_some() {
             answered = true;
-            let alive = matches!(child.try_wait(), Ok(None));
             let listener = crate::port::listener_pid(port);
             // or a listener on this exact profile: a wrapper (Linux's
             // google-chrome script) may leave Chrome as a child of our child
             let on_profile = listener.is_some_and(|l| {
                 crate::port::argv_names_profile(&crate::port::args_of(l), &profile_dir)
             });
-            if crate::port::launched_owns(listener, pid, alive) || on_profile {
+            if crate::port::launched_owns(listener, pid) || on_profile {
                 // Detach: don't wait, don't kill — Chrome persists across CLI invocations.
                 drop(child);
                 return Ok(Some(pid));
