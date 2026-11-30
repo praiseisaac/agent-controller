@@ -932,7 +932,7 @@ mod click_tests {
 
     #[test]
     fn no_browser_backend_clicks_with_el_click() {
-        // el.click() is HTML-only: on an SVG element it threw
+        // the click() method is HTML-only: on an SVG element it threw
         // "el.click is not a function"
         let needle = ["el", ".click()"].concat();
         let shared = ["dom::", "click_el_js()"].concat();

@@ -175,7 +175,7 @@ impl Controller for FirefoxController {
 
     async fn click(&self, loc: &Locator) -> Result<()> {
         loc.check()?;
-        // the press sequence, not el.click(): an SVG element has no click()
+        // the press sequence: an SVG element has no click() method
         let c = agent_controller_core::dom::click_el_js();
         let at = agent_controller_core::dom::click_at_js();
         let js = match loc {
