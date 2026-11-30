@@ -85,18 +85,26 @@ pub async fn launch(port: u16, profile_dir: PathBuf, launch: &LaunchConfig) -> R
     let mut child = spawn_detached(&mut cmd).map_err(|e| anyhow!("spawning Chrome: {e}"))?;
     let pid = child.id();
 
-    // Up only when the endpoint on `port` is this profile's Chrome: an answer
-    // from another browser on the port is never taken for ours.
+    // Up only when the endpoint on `port` is the Chrome just spawned: the
+    // port's listener is our child (`port::launched_owns`). An answer from
+    // another program on the port is never taken for ours. (Chrome's
+    // DevToolsActivePort file is not read: Chrome 158 does not write it for a
+    // fixed --remote-debugging-port.)
     let mut answered = false;
     for _ in 0..100 {
-        if let Some(ws) = browser_ws(port).await {
+        if browser_ws(port).await.is_some() {
             answered = true;
-            if let Some(file) = crate::port::read_active_port(&profile_dir) {
-                if crate::port::owns(&file, port, &ws) {
-                    // Detach: don't wait, don't kill — Chrome persists across CLI invocations.
-                    drop(child);
-                    return Ok(Some(pid));
-                }
+            let alive = matches!(child.try_wait(), Ok(None));
+            let listener = crate::port::listener_pid(port);
+            // or a listener on this exact profile: a wrapper (Linux's
+            // google-chrome script) may leave Chrome as a child of our child
+            let on_profile = listener.is_some_and(|l| {
+                crate::port::argv_names_profile(&crate::port::args_of(l), &profile_dir)
+            });
+            if crate::port::launched_owns(listener, pid, alive) || on_profile {
+                // Detach: don't wait, don't kill — Chrome persists across CLI invocations.
+                drop(child);
+                return Ok(Some(pid));
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
