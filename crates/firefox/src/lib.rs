@@ -261,6 +261,7 @@ impl Controller for FirefoxController {
             coordinates: true,
             screenshot: true,
             upload: true,
+            select: false,
         }
     }
 }

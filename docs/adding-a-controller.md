@@ -10,7 +10,8 @@ This guide uses a fictional `widget` backend as the running example.
 ## What you implement
 
 1. **`Controller`** — the verbs (`navigate`, `snapshot`, `click`, `type_text`,
-   `press`, `scroll`, `screenshot`, optional `menu`, plus `backend`/`target`/
+   `press`, `scroll`, `screenshot`, optional `menu`, `set_files` and
+   `select_option`, plus `backend`/`target`/
    `capabilities`).
 2. **`BackendFactory`** — `identify(opts)` (derive a stable session id without
    spawning) and `open(rec, store, opts)` (resume the live target or start it,

@@ -195,6 +195,7 @@ impl Controller for AndroidEmuController {
             coordinates: true,
             screenshot: true,
             upload: false,
+            select: false,
         }
     }
 }

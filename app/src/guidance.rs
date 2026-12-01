@@ -18,7 +18,7 @@ dialogs and floating panels that the accessibility tree / window / sheet checks 
 miss entirely.
 - Locators: `@e3` (from snapshot), `\"Label text\"`, `css:#sel` (browsers only), \
 or `(x,y)` points. Call `status` to read a backend's capabilities before using an \
-optional verb (`menu`, `upload`)."
+optional verb (`menu`, `upload`, `select`)."
 }
 
 /// Backend-specific advice.
@@ -61,6 +61,10 @@ re-render.
         Backend::Chrome => "chrome — Chrome DevTools Protocol (CDP); no daemon (transient connections per session).
 - File upload: `upload @ref <absolute path>` (CDP DOM.setFileInputFiles) — \
 in-band, no OS picker, no focus stealing.
+- Native `<select>` (pickers, theme switchers): `select @ref <value|label>` sets \
+the option in-band and fires input/change. Don't click the select first: its \
+option list is drawn by the browser, outside the page, and nothing can pick \
+from it. An unknown choice fails listing the options.
 - Same stale-@ref rule: re-snapshot before acting after the page changes.
 - Windows cold-start at 1360x800 (~1.7:1) unless configured (config.toml, \
 `window_size`/`headless` args); a running browser is not resized.",

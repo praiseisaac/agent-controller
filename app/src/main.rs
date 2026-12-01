@@ -117,6 +117,9 @@ enum Command {
         #[arg(required = true)]
         paths: Vec<String>,
     },
+    /// Choose an option of a native <select> (chrome): select <locator> <value|label>.
+    /// Sets it in-band and fires input/change; the browser's popup is never opened.
+    Select { locator: String, choice: String },
     /// Show the bound target and its capabilities.
     Status,
     /// List displays with bounds + backing scale (for pixel↔point mapping).
@@ -370,6 +373,11 @@ async fn run() -> Result<()> {
                 .collect::<Result<_>>()?;
             ctrl.set_files(&loc, &abs).await?;
             ok(cli.json, &format!("uploaded {} file(s) to {locator}", abs.len()));
+        }
+        Command::Select { locator, choice } => {
+            let loc = Locator::parse(&locator);
+            let chosen = ctrl.select_option(&loc, &choice).await?;
+            ok(cli.json, &format!("selected {chosen} in {locator}"));
         }
         Command::Status => {
             let caps = ctrl.capabilities();
@@ -769,9 +777,23 @@ mod tests {
             &["--backend", "ios-sim", "click", ""],
             &["--backend", "mac", "click", ""],
             &["--backend", "mac", "menu", "File>New"],
+            &["--backend", "chrome", "select", "@e3", "dark"],
             &["__responsibility"],
         ] {
             assert!(!runs_in_place(&parsed(argv)), "{argv:?}");
         }
+    }
+
+    #[test]
+    fn select_takes_a_locator_and_a_choice() {
+        match parsed(&["--backend", "chrome", "select", "css:#theme", "Dark mode"]) {
+            Command::Select { locator, choice } => {
+                assert_eq!(locator, "css:#theme");
+                assert_eq!(choice, "Dark mode");
+            }
+            _ => panic!("not select"),
+        }
+        let missing = Cli::try_parse_from(["agent-controller", "select", "@e3"]);
+        assert!(missing.is_err(), "a choice is required");
     }
 }

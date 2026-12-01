@@ -350,6 +350,7 @@ impl Controller for IosSimController {
             coordinates: true,
             screenshot: true,
             upload: false,
+            select: false,
         }
     }
 }

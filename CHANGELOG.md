@@ -9,6 +9,15 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Added
+- **Chrome: `select <locator> <value|label>`** (MCP tool `select`,
+  `capabilities.select`). Chooses an option of a native `<select>` in-band:
+  the options are read, one is picked by value, then label, then either
+  ignoring case (ambiguous, unknown or disabled choices fail, listing the
+  options), it is set by index, and `input` then `change` fire, bubbling. The
+  browser's option popup, which nothing in the page can pick from, is never
+  opened. Other backends report `select: false` and return an error.
+
 ### Fixed
 - **Chrome: a session never drives another program's browser.** A session's
   DevTools port is a hash of its name into 9400–9499, so two names can share

@@ -182,6 +182,18 @@ fn tool_specs() -> Vec<Value> {
             ),
             &["backend", "locator", "paths"],
         ),
+        tool(
+            "select",
+            "Choose an option of a native <select> (a picker, a theme switcher), in-band: the option is set and input/change fire, and the browser's own popup is never opened, so do not click the select first (chrome only — check capabilities.select). Locator addresses the select or its <label> (@ref from snapshot, or css:#sel). `choice` is the option's value or its visible label; an unknown one fails listing the options.",
+            merge(
+                p.clone(),
+                vec![
+                    ("locator", json!({ "type": "string" })),
+                    ("choice", json!({ "type": "string", "description": "The option's value or visible label." })),
+                ],
+            ),
+            &["backend", "locator", "choice"],
+        ),
     ]
 }
 
@@ -286,6 +298,13 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
                 .unwrap_or_default();
             ctrl.set_files(&loc, &paths).await?;
             text_result(format!("uploaded {} file(s)", paths.len()))
+        }
+        "select" => {
+            let loc = Locator::parse(str_arg(args, "locator").unwrap_or_default());
+            let chosen = ctrl
+                .select_option(&loc, str_arg(args, "choice").unwrap_or_default())
+                .await?;
+            text_result(format!("selected {chosen}"))
         }
         other => return Err(anyhow::anyhow!("unknown tool: {other}")),
     })
