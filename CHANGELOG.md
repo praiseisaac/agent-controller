@@ -30,6 +30,29 @@ The running binary reports its version with `agent-controller --version`
   opened. Other backends report `select: false` and return an error.
 
 ### Fixed
+- **A click works on an SVG element.** `click @ref`, `css:`, a label or a role
+  threw `el.click is not a function` on an SVG `<path>`, `<circle>` or `<g>`
+  (`click()` exists only on HTML elements), in chrome, firefox and safari.
+- **Chrome clicks are trusted, fast input.** Every chrome click (ref, css,
+  label, role, point) is now real mouse input, `Input.dispatchMouseEvent`
+  (move, press, release), so the page sees `isTrusted` events, as from a
+  person. One evaluate first finds the element, scrolls it to the centre
+  without animation, and hit-tests (`elementFromPoint`, through open shadow
+  roots) that its centre, else one of four inner points, reaches it or a
+  descendant; then the three events, no waits. A click used to be an
+  untrusted script event that took up to 1.5 s, so a re-render during it
+  could lose it.
+- **A click on a disabled target fails clearly.** chrome refuses an element
+  that is `aria-disabled="true"` (or inside one) with `target is
+  aria-disabled`, and a `:disabled` one with `target is disabled`, where it
+  used to do nothing silently. It also names why else it cannot press:
+  `target is covered by <div#modal>`, `target has no size`, `target is
+  outside the viewport`.
+- firefox and safari, with no trusted input path here, dispatch the press
+  sequence a person's makes — `pointerdown`, `mousedown`, `pointerup`,
+  `mouseup`, `click`, bubbling and composed, with `clientX/Y` at the
+  element's centre (`agent_controller_core::dom`) — so HTML and SVG both
+  take it; a cancelled `pointerdown` drops the mouse events, as in a browser.
 - **Chrome: a session never drives another program's browser.** A session's
   DevTools port is a hash of its name into 9400–9499, so two names can share
   one, and `open` reused whatever answered `/json/version` there. Now a port is

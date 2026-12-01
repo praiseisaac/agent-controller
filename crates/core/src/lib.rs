@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub mod config;
+pub mod dom;
 pub mod session;
 pub use config::{ConfigFile, LaunchConfig};
 pub use session::{now, SessionPaths, SessionRecord, SessionStore};
