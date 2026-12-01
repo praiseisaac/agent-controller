@@ -36,9 +36,12 @@ don't keep the launching CLI's pipe/process-group alive.
 
 ## Session / persistence model
 
-`--session <name>` → isolated profile + deterministic debug port. A new invocation
-reuses a running Chrome on that port (checked via `GET /json/version`) or launches
-one. `@ref`s are the page's `data-abf-ref` attributes. `runtime.endpoint` is the
+`--session <name>` → isolated profile + a debug port, starting at a hash of the
+name into 9400–9499 (`src/port.rs`). A new invocation reuses the session's own
+Chrome — it reports the browser target recorded at launch (`config.browser`), or
+its listener runs with the session's `--user-data-dir` — or launches one on the
+first free port; a port another program holds is skipped. The port is kept in
+`config.port`. `@ref`s are the page's `data-abf-ref` attributes. `runtime.endpoint` is the
 page WebSocket URL.
 
 ## Launch settings

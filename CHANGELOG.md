@@ -9,6 +9,24 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Fixed
+- **Chrome: a session never drives another program's browser.** A session's
+  DevTools port is a hash of its name into 9400–9499, so two names can share
+  one, and `open` reused whatever answered `/json/version` there. Now a port is
+  reused only when the browser on it reports the browser target path the
+  session recorded at launch (`config.browser`), or the port's listener runs
+  with the session's `--user-data-dir`; a port anything else holds is skipped
+  (the next one in the range is tried) and never connected to. At launch the
+  endpoint counts only when the port's listener is the Chrome just spawned;
+  with no `lsof` to read it, the launch fails closed. `lsof` and `ps -ww` run
+  by absolute path only, and a profile folder holding ` --` is refused.
+  Nothing reads `DevToolsActivePort`, which Chrome 158 does not write for a
+  fixed `--remote-debugging-port`. The port a session launched on is kept in
+  `config.port` and tried first next time. A launch whose Chrome exits, or
+  whose port answers as another program, fails at once with the port and its
+  holder (`pid … (command, profile …/name/profile)`: the profile's last two
+  parts only, never the home folder's path).
+
 ### Changed
 - **Chrome: the realistic cursor runs in an isolated world.** Its script and
   state are no longer in the page's main world (`window.__acCursor`,
