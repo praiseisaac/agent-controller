@@ -174,6 +174,7 @@ impl Controller for FirefoxController {
     }
 
     async fn click(&self, loc: &Locator) -> Result<()> {
+        loc.check()?;
         let js = match loc {
             Locator::Ref(r) => format!(
                 "(() => {{ const el=document.querySelector('[data-abf-ref=\"{r}\"]'); if(!el) throw new Error('no element @{r}'); el.scrollIntoView({{block:'center'}}); if(el.focus) try{{el.focus();}}catch(e){{}} el.click(); return true; }})()"
@@ -231,6 +232,7 @@ impl Controller for FirefoxController {
     }
 
     async fn set_files(&self, loc: &Locator, paths: &[String]) -> Result<()> {
+        loc.check()?;
         let selector = match loc {
             Locator::Ref(r) => format!("[data-abf-ref=\"{r}\"]"),
             Locator::Css(s) => s.clone(),

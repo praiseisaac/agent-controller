@@ -60,7 +60,10 @@ impl std::str::FromStr for Backend {
 
 /// A way to address an element. Backends interpret the variants they support and
 /// return [`Error`] for the rest (advertised via [`Capabilities`]).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Not `Deserialize`: a locator is made by [`Locator::parse`], which refuses a
+/// bad `@ref`, and a deserializer would make a `Ref` without that check.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum Locator {
     /// `@eN` reference produced by the most recent [`Controller::snapshot`].
@@ -79,22 +82,91 @@ pub enum Locator {
 
 impl Locator {
     /// Parse a CLI token: `@e3` -> Ref, `css:#id` -> Css, `(120,40)` -> Point,
-    /// anything else -> Label.
-    pub fn parse(s: &str) -> Locator {
+    /// anything else -> Label. An `@ref` that [`Locator::checked_ref`] refuses
+    /// is an error here, so no backend ever receives it.
+    pub fn parse(s: &str) -> Result<Locator> {
         if let Some(rest) = s.strip_prefix('@') {
-            return Locator::Ref(rest.to_string());
+            return Ok(Locator::Ref(Locator::checked_ref(rest)?.to_string()));
         }
         if let Some(rest) = s.strip_prefix("css:") {
-            return Locator::Css(rest.to_string());
+            return Ok(Locator::Css(rest.to_string()));
         }
         if let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
             if let Some((x, y)) = inner.split_once(',') {
                 if let (Ok(x), Ok(y)) = (x.trim().parse(), y.trim().parse()) {
-                    return Locator::Point { x, y };
+                    return Ok(Locator::Point { x, y });
                 }
             }
         }
-        Locator::Label(s.to_string())
+        Ok(Locator::Label(s.to_string()))
+    }
+
+    /// An `@ref` as a backend may splice it into page JS or a selector: 1–64 of
+    /// `[A-Za-z0-9_-]`, which snapshots' refs (`e12`) always are. Anything else
+    /// is refused, never escaped and used.
+    pub fn checked_ref(r: &str) -> Result<&str> {
+        let ok = !r.is_empty()
+            && r.len() <= 64
+            && r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if ok {
+            Ok(r)
+        } else {
+            Err(anyhow!(
+                "not an @ref: {:?} — a ref is letters, digits, '_' or '-' (e.g. @e12, from snapshot)",
+                r.chars().take(40).collect::<String>()
+            ))
+        }
+    }
+
+    /// `Ok` unless this is an `@ref` that [`Locator::checked_ref`] refuses.
+    pub fn check(&self) -> Result<()> {
+        if let Locator::Ref(r) = self {
+            Locator::checked_ref(r)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod locator_tests {
+    use super::*;
+
+    #[test]
+    fn a_ref_is_letters_digits_underscore_or_dash_and_nothing_else_is_spliced() {
+        for ok in ["e12", "E_3", "a-b", "x"] {
+            assert_eq!(Locator::checked_ref(ok).unwrap(), ok);
+        }
+        for bad in [
+            "",
+            "e1\"]",
+            "e1'); alert(1); ('",
+            "e1 e2",
+            "e1\\",
+            "é1",
+            "e1`",
+            "e1}",
+        ] {
+            let e = Locator::checked_ref(bad).unwrap_err().to_string();
+            assert!(e.starts_with("not an @ref"), "{bad:?}: {e}");
+        }
+        assert!(Locator::checked_ref(&"e".repeat(65)).is_err());
+        assert!(Locator::checked_ref(&"e".repeat(64)).is_ok());
+        // parse refuses it: no Locator::Ref with a bad ref comes out of parsing
+        let e = Locator::parse("@e1'x").unwrap_err().to_string();
+        assert!(e.starts_with("not an @ref"), "{e}");
+        assert!(Locator::parse("@").is_err());
+        assert!(matches!(Locator::parse("@e12").unwrap(), Locator::Ref(r) if r == "e12"));
+        // only refs are checked: css and labels are passed as JSON strings
+        assert!(matches!(Locator::parse("css:a[href='x']").unwrap(), Locator::Css(_)));
+        assert!(matches!(Locator::parse("Sign in").unwrap(), Locator::Label(_)));
+        assert!(matches!(Locator::parse("(1,2)").unwrap(), Locator::Point { .. }));
+        // a Ref built directly is still caught by check(), which backends call
+        assert!(Locator::Ref("e1'x".into()).check().is_err());
+        // and nothing deserializes one past parse: Locator derives no Deserialize
+        let src = include_str!("lib.rs");
+        let at = src.find("pub enum Locator {").unwrap();
+        let derive = src[..at].rfind("#[derive(").unwrap();
+        assert!(!src[derive..at].contains("Deserialize"), "Locator must not derive Deserialize");
     }
 }
 

@@ -9,6 +9,17 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Security
+- **An `@ref` is only letters, digits, `_` or `-`** (1–64). `Locator::parse`
+  now returns `Result` and refuses any other ref, and the CLI and MCP parse the
+  locator before a backend is created, so a bad ref fails before anything
+  starts and no backend receives it. chrome, firefox and safari also check a
+  `Locator::Ref` they are handed directly before splicing it into page JS or a
+  selector. The error is `not an @ref: …`. Snapshots' refs (`e12`) are
+  unaffected.
+  `Locator` no longer derives `Deserialize`, so nothing can build a `Ref`
+  past `parse`.
+
 ### Added
 - **Chrome: `select <locator> <value|label>`** (MCP tool `select`,
   `capabilities.select`). Chooses an option of a native `<select>` in-band:
