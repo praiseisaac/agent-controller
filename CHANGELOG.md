@@ -30,6 +30,13 @@ The running binary reports its version with `agent-controller --version`
   opened. Other backends report `select: false` and return an error.
 
 ### Fixed
+- **ios-sim builds without an installed protoc.** Its build script compiles
+  `idb.proto` with the protoc bundled by `protoc-bin-vendored` (3.3, protoc
+  36.2) unless `PROTOC` names one, so a broken Homebrew protoc (abseil
+  upgraded under protoc 29.3) no longer fails the build. An explicit, non-empty
+  `PROTOC` still wins. The descriptor set for `idb.proto` is byte-identical
+  from Homebrew's protoc 35.0 and the bundled 36.2, so the generated code is
+  unchanged.
 - **A click works on an SVG element.** `click @ref`, `css:`, a label or a role
   threw `el.click is not a function` on an SVG `<path>`, `<circle>` or `<g>`
   (`click()` exists only on HTML elements), in chrome, firefox and safari.

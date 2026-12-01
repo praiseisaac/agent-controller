@@ -28,3 +28,6 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 tonic-build = "0.12"
+# protoc itself, so a build needs none installed (a Homebrew protoc can break
+# when abseil is upgraded under it). An explicit PROTOC still wins.
+protoc-bin-vendored = "3.3"
