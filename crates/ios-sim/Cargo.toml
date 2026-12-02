@@ -26,8 +26,14 @@ tracing.workspace = true
 # coordinate space of the accessibility tree and taps.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[features]
+# protoc itself, so a build needs none installed (a Homebrew protoc can break
+# when abseil is upgraded under it). On by default; an explicit PROTOC still
+# wins. Build without it (`--no-default-features` on the app) to keep its
+# prebuilt protoc binaries out of the dependency graph, and set PROTOC.
+default = ["vendored-protoc"]
+vendored-protoc = ["dep:protoc-bin-vendored"]
+
 [build-dependencies]
 tonic-build = "0.12"
-# protoc itself, so a build needs none installed (a Homebrew protoc can break
-# when abseil is upgraded under it). An explicit PROTOC still wins.
-protoc-bin-vendored = "3.3"
+protoc-bin-vendored = { version = "3.3", optional = true }

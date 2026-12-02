@@ -10,6 +10,12 @@ build = "build.rs"
 name = "agent-controller"
 path = "src/main.rs"
 
+[features]
+default = ["vendored-protoc"]
+# The ios-sim backend compiles idb.proto with protoc-bin-vendored's protoc
+# (see crates/ios-sim). Off: PROTOC must name a protoc.
+vendored-protoc = ["agent-controller-ios-sim/vendored-protoc"]
+
 [dependencies]
 agent-controller-core = { path = "../crates/core" }
 # cross-platform backends
@@ -24,7 +30,7 @@ base64.workspace = true
 
 # macOS-only backends
 [target.'cfg(target_os = "macos")'.dependencies]
-agent-controller-ios-sim = { path = "../crates/ios-sim" }
+agent-controller-ios-sim = { path = "../crates/ios-sim", default-features = false }
 agent-controller-mac = { path = "../crates/mac" }
 agent-controller-safari = { path = "../crates/safari" }
 # posix_spawn with responsibility disclaimed (disclaim.rs); already in Cargo.lock

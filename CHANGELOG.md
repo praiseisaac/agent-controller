@@ -37,6 +37,10 @@ The running binary reports its version with `agent-controller --version`
   `PROTOC` still wins. The descriptor set for `idb.proto` is byte-identical
   from Homebrew's protoc 35.0 and the bundled 36.2, so the generated code is
   unchanged.
+  The bundled protoc sits behind the `vendored-protoc` feature (on by default,
+  on both `agent-controller` and `agent-controller-ios-sim`): a build with
+  `--no-default-features` leaves its prebuilt binaries out of the dependency
+  graph, and then needs `PROTOC`.
 - **A click works on an SVG element.** `click @ref`, `css:`, a label or a role
   threw `el.click is not a function` on an SVG `<path>`, `<circle>` or `<g>`
   (`click()` exists only on HTML elements), in chrome, firefox and safari.
