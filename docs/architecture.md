@@ -3,10 +3,10 @@
 `agent-controller` is one tool that drives many automation targets — native
 macOS apps, the iOS Simulator, and the Firefox/Chrome/Safari browsers — behind a
 single interface. A backend is chosen at runtime; everything above the interface
-(CLI, session store, MCP server, `doctor`, `displays`) is written once.
+(CLI, session store, `doctor`, `displays`) is written once.
 
 ```
-CLI  /  MCP server  (agent-controller mcp)
+CLI  (agent-controller <verb>)
                 │  builds via factory::create → Box<dyn Controller>
                 ▼
         ┌───────────────── Controller (trait) ─────────────────┐
@@ -31,7 +31,7 @@ CLI  /  MCP server  (agent-controller mcp)
 | `agent-controller-safari` | Safari backend over `safaridriver` (W3C WebDriver/HTTP). |
 | `agent-controller-windows` | Windows desktop backend (UI Automation + SendInput + GDI). Windows-only. |
 | `agent-controller-android-emu` | Android emulator/device backend over `adb`/`uiautomator`. Cross-platform. |
-| `agent-controller` (binary) | CLI + factory registry + MCP server; depends on each backend crate (OS-gated). |
+| `agent-controller` (binary) | CLI + factory registry; depends on each backend crate (OS-gated). |
 
 ### Cross-platform compilation
 
@@ -123,7 +123,7 @@ invocations. Each transport needs something different:
 ```
 agent-controller [--backend B] [--session N] [--udid U] [--app A] [--home D] [--json] [--takeover]
                  [--window-size WxH] [--window-position X,Y] [--headless] <cmd>
-  use <target> · snapshot · click <loc> · type <text> · press <key>
-  scroll <dir> [amount] · screenshot [path] · menu <path> · status
-  sessions · session show|rm|path|prune · config show|init|path · displays · doctor · mcp
+  use|navigate <target> · snapshot · click <loc> · type <text> · press <key>
+  scroll <dir> [amount] · screenshot [path] · menu <path> · upload <loc> <path>… · status
+  sessions · session show|rm|path|prune · config show|init|path · displays · doctor · guidance [backend]
 ```

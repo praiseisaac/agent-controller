@@ -1,7 +1,7 @@
 //! Backend-agnostic core for `agent-controller`.
 //!
 //! Defines the [`Controller`] trait that every backend (mac, firefox, chrome,
-//! safari, ios-sim) implements, plus the shared value types the CLI / MCP / chat
+//! safari, ios-sim) implements, plus the shared value types the CLI / chat
 //! layers speak in. A backend is selected at runtime by the factory; everything
 //! above the trait is written once and works for all backends.
 
@@ -198,7 +198,7 @@ impl std::str::FromStr for ScrollDir {
     }
 }
 
-/// What a backend can do, so the dispatch/MCP layer can gate optional commands
+/// What a backend can do, so the CLI dispatch can gate optional commands
 /// instead of every backend faking unsupported ones.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -231,7 +231,7 @@ pub struct Options {
     /// Use the global cursor / focus-stealing input path (mac) instead of the
     /// non-interruptive targeted path.
     pub takeover: bool,
-    /// Browser launch overrides from this invocation (CLI flags / MCP args).
+    /// Browser launch overrides from this invocation (CLI flags).
     /// The factory resolves these over the config file + env into the
     /// effective settings before `open`; browsers apply them on cold start.
     pub launch: LaunchConfig,

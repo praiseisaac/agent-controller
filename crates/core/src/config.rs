@@ -1,6 +1,6 @@
 //! User configuration: browser launch settings (window geometry, headless,
 //! extra args), layered from `<home>/config.toml` → environment → per-call
-//! overrides (CLI flags / MCP args). Backends read the resolved
+//! overrides (CLI flags). Backends read the resolved
 //! [`LaunchConfig`] off [`crate::Options::launch`] when they cold-start a browser.
 //!
 //! Window size is opinionated: with nothing configured, browsers open at
@@ -163,7 +163,7 @@ impl LaunchConfig {
 
     /// Resolve the effective launch config for `backend`: config file
     /// (`[launch]` then `[launch.<backend>]`) → environment → `overrides`
-    /// (CLI flags / MCP args, highest precedence).
+    /// (CLI flags, highest precedence).
     pub fn resolve(
         home: &Path,
         backend: Backend,

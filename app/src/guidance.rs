@@ -1,6 +1,5 @@
 //! Operating guidance for driving each backend well — the runtime source of
-//! truth surfaced to MCP clients (the `initialize` `instructions` field and the
-//! `guidance` tool). The same advice is mirrored as a `## Automation guidance`
+//! truth printed by `agent-controller guidance [backend]`. The same advice is mirrored as a `## Automation guidance`
 //! doc-comment atop each backend crate (`crates/*/src/lib.rs`) so it's visible
 //! from the source too; keep the two in sync when either changes.
 
@@ -28,7 +27,7 @@ pub fn for_backend(b: Backend) -> &'static str {
 - Foreground-only: the target is brought to the front and \"owned\" while you \
 drive it; you cannot use it concurrently, and focus will move to it.
 - Several instances of one app (e.g. multiple Firefox/Chrome windows) share a \
-bundle id. Pass `pid` (`--pid <n>`) to bind one specific process; list processes \
+bundle id. Pass `--pid <n>` to bind one specific process; list processes \
 to find it. The session is keyed `mac/pid-<n>`.
 - `click \"Label\"` / `click role:AXButton` use AXPress (cursor-free). `click \
 @ref` / `(x,y)` post a synthetic click.
@@ -56,20 +55,20 @@ try to open the native dialog.
 - @ref ids are data-abf-ref DOM attributes; re-snapshot after navigation or a \
 re-render.
 - Windows cold-start at 1360x800 (~1.7:1) unless configured (config.toml, \
-`window_size`/`headless` args); a running browser is not resized.",
+`--window-size`/`--headless` flags); a running browser is not resized.",
 
         Backend::Chrome => "chrome — Chrome DevTools Protocol (CDP); no daemon (transient connections per session).
 - File upload: `upload @ref <absolute path>` (CDP DOM.setFileInputFiles) — \
 in-band, no OS picker, no focus stealing.
 - Same stale-@ref rule: re-snapshot before acting after the page changes.
 - Windows cold-start at 1360x800 (~1.7:1) unless configured (config.toml, \
-`window_size`/`headless` args); a running browser is not resized.",
+`--window-size`/`--headless` flags); a running browser is not resized.",
 
         Backend::Safari => "safari — safaridriver (W3C WebDriver). Requires Remote Automation enabled (run `doctor`).
 - No in-band upload verb yet (capabilities.upload = false). For a file <input>, \
 fall back to the mac backend's native-dialog route with `takeover`.
 - New windows open at 1360x800 (~1.7:1) unless configured (config.toml, \
-`window_size` arg); headless is not available.",
+`--window-size` flag); headless is not available.",
 
         Backend::IosSim => "ios-sim — a booted iOS Simulator via idb_companion.
 - Coordinates are logical points, and screenshots are downscaled to that same \
@@ -89,8 +88,8 @@ the mac route.",
     }
 }
 
-/// Full guidance: general advice plus every backend's notes. Returned by the
-/// `guidance` tool when no specific backend is requested.
+/// Full guidance: general advice plus every backend's notes. Printed by
+/// `guidance` when no specific backend is requested.
 pub fn all() -> String {
     let mut s = String::from(general());
     for b in [

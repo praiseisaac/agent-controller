@@ -2,7 +2,7 @@
 
 A backend teaches `agent-controller` to drive a new target (an app, a device, a
 browser, an emulator…). You implement two traits in a new crate and register it
-in one place — the CLI, session store, `doctor`, and MCP server then work for
+in one place — the CLI, session store, and `doctor` then work for
 your backend automatically, because they only ever talk to `dyn Controller`.
 
 This guide uses a fictional `widget` backend as the running example.
@@ -153,7 +153,7 @@ pub fn registry(backend: Backend) -> Result<Box<dyn BackendFactory>> {
 ```
 
 And add the crate to the workspace `members` (root `Cargo.toml`) and as a
-dependency of `app` (`app/Cargo.toml`). That's it — no CLI/MCP changes.
+dependency of `app` (`app/Cargo.toml`). That's it — no CLI changes.
 
 ## The value types you'll use
 
@@ -201,9 +201,7 @@ cargo build
 agent-controller --backend widget status
 agent-controller --backend widget snapshot
 agent-controller --backend widget click @e1
-# MCP: it's already a tool — no extra work
-echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"snapshot","arguments":{"backend":"widget"}}}' \
-  | agent-controller mcp
+agent-controller --backend widget --json click @e1   # {"ok":true,...}
 ```
 
 If your backend needs a permission or external tool, add a check to

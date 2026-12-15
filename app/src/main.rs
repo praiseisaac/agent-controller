@@ -1,18 +1,41 @@
 //! `agent-controller` CLI. Backend-agnostic surface over `Box<dyn Controller>`,
-//! with per-item persistent sessions. Currently wires the iOS Simulator backend;
-//! other backends plug in via the factory registry.
+//! with per-item persistent sessions. Every backend plugs in via the factory
+//! registry; the CLI is the only interface (agents drive it via a shell).
 
 mod factory;
 mod guidance;
-mod mcp;
 
 use agent_controller_core::{now, Backend, ConfigFile, LaunchConfig, Locator, ScrollDir, SessionStore};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+const LONG_ABOUT: &str = "Drive apps/devices for agents.
+
+One CLI over every backend (mac, ios-sim, android-emu, windows, firefox, chrome, \
+safari). Pick one with --backend and keep state across calls with --session (browsers), \
+--udid (simulators/devices) or --app/--pid (desktop apps).";
+
+const AFTER_HELP: &str = "How to work:
+  1. Open a target:   agent-controller --backend chrome --session work navigate https://example.com
+  2. Snapshot:        agent-controller --backend chrome --session work snapshot
+     Each control gets an @ref (e.g. @e12).
+  3. Act:             click @e12 | type \"text\" | press Enter | scroll down | upload @e5 /abs/file
+  4. Snapshot again:  @refs go stale once the UI changes; re-snapshot before the next action,
+     and take a `screenshot` to confirm what is actually in front.
+
+Run `agent-controller guidance <backend>` for each backend's specifics (foreground/takeover
+rules, upload method, instance targeting) before automating it; `guidance` alone prints all.
+Add --json to any verb for machine-readable output; errors print {\"ok\":false,\"error\":…}
+on stdout and exit 1. `<verb> --help` for each verb's arguments.";
+
 #[derive(Parser)]
-#[command(name = "agent-controller", about = "Drive apps/devices for agents")]
+#[command(
+    name = "agent-controller",
+    about = "Drive apps/devices for agents",
+    long_about = LONG_ABOUT,
+    after_help = AFTER_HELP
+)]
 struct Cli {
     /// Backend to use.
     #[arg(long, default_value = "ios-sim", global = true)]
@@ -68,6 +91,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Open a target: a URL, a bundle id to launch, or `home`.
+    #[command(visible_alias = "navigate")]
     Use { target: String },
     /// Print the accessibility tree with @refs.
     Snapshot,
@@ -99,8 +123,8 @@ enum Command {
     Displays,
     /// Check macOS permissions and guide through granting them.
     Doctor,
-    /// Run an MCP server (stdio) exposing the backends as tools.
-    Mcp,
+    /// Print best-practice notes for driving a backend (all backends if omitted).
+    Guidance { backend: Option<String> },
     /// List all sessions.
     Sessions,
     /// Manage sessions.
@@ -159,14 +183,19 @@ enum SessionCmd {
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = run().await {
-        eprintln!("error: {e:#}");
+    let cli = Cli::parse();
+    let json = cli.json;
+    if let Err(e) = run(cli).await {
+        if json {
+            println!("{}", serde_json::json!({"ok": false, "error": format!("{e:#}")}));
+        } else {
+            eprintln!("error: {e:#}");
+        }
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
+async fn run(cli: Cli) -> Result<()> {
     let store = SessionStore::discover(cli.home.clone())?;
 
     // These commands don't need a controller.
@@ -198,7 +227,7 @@ async fn run() -> Result<()> {
         #[cfg(not(target_os = "macos"))]
         Command::Displays => return Err(anyhow::anyhow!("`displays` is macOS-only")),
         Command::Doctor => return doctor(cli.json).await,
-        Command::Mcp => return mcp::serve().await,
+        Command::Guidance { backend } => return print_guidance(backend.as_deref(), cli.json),
         Command::FirefoxDaemon {
             session,
             profile,
@@ -234,7 +263,7 @@ async fn run() -> Result<()> {
     match cli.command {
         Command::Use { target } => {
             ctrl.navigate(&target).await?;
-            ok(cli.json, &format!("opened {target}"));
+            ok_with(cli.json, &format!("opened {target}"), serde_json::json!({"session": id, "target": target}));
         }
         Command::Snapshot => {
             let snap = ctrl.snapshot().await?;
@@ -247,20 +276,21 @@ async fn run() -> Result<()> {
         Command::Click { locator } => {
             let loc = Locator::parse(&locator);
             ctrl.click(&loc).await?;
-            ok(cli.json, &format!("clicked {locator}"));
+            ok_with(cli.json, &format!("clicked {locator}"), serde_json::json!({"session": id, "locator": locator}));
         }
         Command::Type { text } => {
             ctrl.type_text(&text).await?;
-            ok(cli.json, &format!("typed {} chars", text.chars().count()));
+            let chars = text.chars().count();
+            ok_with(cli.json, &format!("typed {chars} chars"), serde_json::json!({"session": id, "chars": chars}));
         }
         Command::Press { key } => {
             ctrl.press(&key).await?;
-            ok(cli.json, &format!("pressed {key}"));
+            ok_with(cli.json, &format!("pressed {key}"), serde_json::json!({"session": id, "key": key}));
         }
         Command::Scroll { direction, amount } => {
             let dir: ScrollDir = direction.parse()?;
             ctrl.scroll(dir, amount).await?;
-            ok(cli.json, &format!("scrolled {direction} {amount}"));
+            ok_with(cli.json, &format!("scrolled {direction} {amount}"), serde_json::json!({"session": id, "direction": direction, "amount": amount}));
         }
         Command::Screenshot { path } => {
             let img = ctrl.screenshot().await?;
@@ -275,7 +305,7 @@ async fn run() -> Result<()> {
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::json!({"ok": true, "path": out, "format": img.format, "bytes": img.data.len()})
+                    serde_json::json!({"ok": true, "session": id, "path": out, "format": img.format, "bytes": img.data.len()})
                 );
             } else {
                 println!(
@@ -288,7 +318,7 @@ async fn run() -> Result<()> {
         }
         Command::Menu { path } => {
             ctrl.menu(&path).await?;
-            ok(cli.json, &format!("invoked menu {path}"));
+            ok_with(cli.json, &format!("invoked menu {path}"), serde_json::json!({"session": id, "path": path}));
         }
         Command::Upload { locator, paths } => {
             let loc = Locator::parse(&locator);
@@ -303,7 +333,7 @@ async fn run() -> Result<()> {
                 })
                 .collect::<Result<_>>()?;
             ctrl.set_files(&loc, &abs).await?;
-            ok(cli.json, &format!("uploaded {} file(s) to {locator}", abs.len()));
+            ok_with(cli.json, &format!("uploaded {} file(s) to {locator}", abs.len()), serde_json::json!({"session": id, "locator": locator, "paths": abs}));
         }
         Command::Status => {
             let caps = ctrl.capabilities();
@@ -311,7 +341,7 @@ async fn run() -> Result<()> {
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::json!({"backend": backend.as_str(), "session": id, "target": ctrl.target(), "capabilities": caps})
+                    serde_json::json!({"ok": true, "backend": backend.as_str(), "session": id, "target": ctrl.target(), "capabilities": caps})
                 );
             } else {
                 println!(
@@ -328,7 +358,7 @@ async fn run() -> Result<()> {
         | Command::Config(_)
         | Command::Displays
         | Command::Doctor
-        | Command::Mcp
+        | Command::Guidance { .. }
         | Command::FirefoxDaemon { .. } => {
             unreachable!("handled above")
         }
@@ -487,7 +517,18 @@ fn session_cmd(store: &SessionStore, sub: &SessionCmd, json: bool) -> Result<()>
 }
 
 #[cfg(not(target_os = "macos"))]
-async fn doctor(_json: bool) -> Result<()> {
+async fn doctor(json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "ready": true,
+                "message": "macOS-only permission checks; nothing to verify on this platform"
+            })
+        );
+        return Ok(());
+    }
     println!("doctor: macOS-only permission checks; nothing to verify on this platform.");
     println!("Browser backends (firefox/chrome) and android-emu need their tools on PATH.");
     Ok(())
@@ -510,6 +551,7 @@ async fn doctor(json: bool) -> Result<()> {
                 "screen_recording": screen,
                 "safaridriver": safaridriver,
                 "safari_remote_automation": remote_automation,
+                "ok": true,
                 "ready": ax && screen,
             })
         );
@@ -581,9 +623,41 @@ fn now_millis() -> u128 {
 }
 
 fn ok(json: bool, msg: &str) {
+    ok_with(json, msg, serde_json::json!({}));
+}
+
+/// Success output: `msg` as text, or `{"ok":true,"message":msg,...extra}` under `--json`.
+fn ok_with(json: bool, msg: &str, extra: serde_json::Value) {
     if json {
-        println!("{}", serde_json::json!({"ok": true, "message": msg}));
+        let mut v = serde_json::json!({"ok": true, "message": msg});
+        if let (Some(obj), serde_json::Value::Object(extra)) = (v.as_object_mut(), extra) {
+            obj.extend(extra);
+        }
+        println!("{v}");
     } else {
         println!("{msg}");
     }
+}
+
+/// `guidance [backend]`: general advice plus one backend's notes, or all of them.
+fn print_guidance(backend: Option<&str>, json: bool) -> Result<()> {
+    let (name, text) = match backend {
+        Some(b) => {
+            let b: Backend = b.parse()?;
+            (
+                Some(b.as_str()),
+                format!("{}\n\n{}", guidance::general(), guidance::for_backend(b)),
+            )
+        }
+        None => (None, guidance::all()),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"ok": true, "backend": name, "text": text})
+        );
+    } else {
+        println!("{text}");
+    }
+    Ok(())
 }

@@ -3,7 +3,8 @@
 Pluggable UI automation for agents. A backend-agnostic core defines a single
 `Controller` trait (snapshot → click → type → screenshot); concrete backends
 implement it and are selected at runtime by a factory. The same CLI, session
-store, `doctor`, and MCP server work across every backend.
+store, and `doctor` work across every backend. agent-controller is CLI-only:
+agents drive it through a shell, with `--json` for structured output.
 
 | Backend | Target | Transport |
 |---|---|---|
@@ -105,7 +106,7 @@ crates/ios-sim   agent-controller-ios-sim — iOS Simulator (idb_companion gRPC)
 crates/firefox   agent-controller-firefox — Firefox (WebDriver BiDi + daemon)
 crates/chrome    agent-controller-chrome  — Chrome (CDP)
 crates/safari    agent-controller-safari  — Safari (safaridriver/WebDriver)
-app              agent-controller         — CLI + factory registry + MCP server
+app              agent-controller         — CLI + factory registry
 ```
 
 ## iOS Simulator backend
@@ -160,22 +161,26 @@ agent-controller screenshot out.png            # capture PNG
 `--udid` selects among multiple booted sims (defaults to the only booted one).
 `--json` emits structured output for agents.
 
-## MCP server
+## Driving it from an agent
 
-`agent-controller mcp` runs a stdio MCP (JSON-RPC) server exposing the backends
-as tools, so an MCP client (e.g. Claude) can drive any backend. Tools: `navigate`,
-`snapshot`, `click`, `type`, `press`, `scroll`, `screenshot` — each takes a
-`backend` arg (`mac`/`ios-sim`/`firefox`/`chrome`/`safari`) plus optional
-`session`/`udid`/`app`. `screenshot` returns an image; the rest return text.
-
-Register with Claude Code:
+Agents (e.g. Claude Code) call the CLI through their shell tool. The loop is
+snapshot → act → snapshot:
 
 ```sh
-claude mcp add agent-controller -- agent-controller mcp
+agent-controller --backend chrome --session work navigate https://example.com  # `navigate` = `use`
+agent-controller --backend chrome --session work --json snapshot   # each control gets an @ref
+agent-controller --backend chrome --session work --json click @e12
+agent-controller --backend chrome --session work --json screenshot # {"ok":true,"path":…}
+agent-controller guidance chrome   # per-backend rules (takeover, upload, instance targeting)
 ```
 
-Then ask Claude to, e.g., "snapshot the ios-sim and tap Settings", or "open
-example.com in chrome and screenshot it".
+`agent-controller --help` summarises the workflow; `guidance [backend]` prints
+the operating notes for one backend (or all). Under `--json` every verb prints
+one JSON object (`{"ok":true,…}`; `snapshot` prints the tree), and a failure
+prints `{"ok":false,"error":"…"}` and exits 1.
+
+> Earlier versions also shipped an `agent-controller mcp` stdio server. It has
+> been removed; everything it did is available from the CLI above.
 
 ## Browser launch settings
 
@@ -195,8 +200,8 @@ headless = true
 ```
 
 Env vars (`AGENT_CONTROLLER_WINDOW_SIZE=WxH`, `AGENT_CONTROLLER_HEADLESS=1`) and
-flags (`--window-size 1600x900`, `--window-position 0,0`, `--headless`; MCP
-`window_size` / `headless` args) override the file. Settings apply on cold start
+flags (`--window-size 1600x900`, `--window-position 0,0`, `--headless`)
+override the file. Settings apply on cold start
 only; a running browser is never resized. Details:
 [docs/session-management.md](docs/session-management.md#user-config-configtoml).
 

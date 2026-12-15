@@ -132,6 +132,8 @@ $BIN installed. Per-backend setup:
   chrome   needs Google Chrome installed (auto-detected); no setup
 
 Check everything:   $BIN doctor
-Register with Claude (MCP):   claude mcp add agent-controller -- $BIN mcp
+Drive an app:       $BIN --backend chrome --session demo navigate https://example.com
+                    $BIN --backend chrome --session demo snapshot   (then click @eN / type / press)
+How to work:        $BIN --help   and   $BIN guidance <backend>
 Docs:               $REPO_DIR/docs/
 EOF
