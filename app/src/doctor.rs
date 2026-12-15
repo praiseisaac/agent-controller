@@ -114,6 +114,7 @@ pub fn report(
     });
     let all_ok = checks.values().all(|v| v == &Value::Bool(true));
     json!({
+        "ok": true,
         "backend": backend.as_str(),
         "prompted": false,
         "checks": checks,

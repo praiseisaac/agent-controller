@@ -8,7 +8,7 @@
 One tool that drives many UI-automation targets — native macOS apps, the iOS
 Simulator, an Android emulator, a Windows desktop, and the Firefox/Chrome/Safari
 browsers — behind a **single `Controller` interface**, selected at runtime by a
-factory. The CLI, session store, `doctor`, and MCP server are written once
+factory. The CLI, session store, and `doctor` are written once
 against `dyn Controller`; adding a backend never touches them.
 
 Origin: extend the existing `agent-browser-firefox` idea to the whole desktop,
@@ -20,7 +20,7 @@ abstracted so every target inherits a common interface.
   (`Locator`, `Snapshot`, `Element`, `Rect`, `Image`, `Capabilities`), the
   `Backend` enum, the `BackendFactory` trait, and the on-disk `SessionStore`.
   Each backend is its own crate. `app/` is the `agent-controller` binary (CLI +
-  factory registry + MCP server).
+  factory registry); it is CLI-only.
 - **Controller verbs:** `navigate, snapshot, click, type_text, press, scroll,
   screenshot, menu(default-unsupported), backend, target, capabilities`.
 - **Locators:** `@ref` (from snapshot), `Label`/`Text`, `Role`, `Css` (browsers,
@@ -74,26 +74,26 @@ abstracted so every target inherits a common interface.
 
 ## Tooling shipped
 
-- **CLI:** `use/snapshot/click/type/press/scroll/screenshot/menu/status` +
+- **CLI:** `use` (alias `navigate`)`/snapshot/click/type/press/scroll/screenshot/menu/upload/status` +
   `sessions`, `session show|rm|path|prune`, `config show|init|path`, `displays`,
-  `doctor`, `mcp`, `version`.
+  `doctor` (`--no-prompt` to only read), `guidance [backend]`, `version`. Every verb
+  prints one JSON object under `--json`; errors print `{"ok":false,"error":…}`.
 - **Versioning:** semver in the workspace `Cargo.toml` (0.2.0), `app/build.rs`
   stamps git sha (+`-dirty`) and build date (`SOURCE_DATE_EPOCH` honoured);
-  `--version`/`version --json`/`status --json`/MCP `serverInfo` expose it.
+  `--version`/`version --json`/`status --json` expose it.
   `CHANGELOG.md` (Keep a Changelog), tags `vX.Y.Z`, release steps in
   `CONTRIBUTING.md`; `install.sh` pins a tag via `AGENT_CONTROLLER_REF`.
 - **Browser launch config:** `core::config::LaunchConfig` (width/height/x/y/
   headless/args), layered `<home>/config.toml` (`[launch]`, `[launch.<backend>]`)
-  → env → `--window-size`/`--window-position`/`--headless` (MCP `window_size`/
-  `headless`). Default 1360x800 (~1.7:1); one dimension derives the other at that
+  → env → `--window-size`/`--window-position`/`--headless`. Default 1360x800 (~1.7:1); one dimension derives the other at that
   ratio. Resolved once in `factory::create` into `Options.launch`; applied on
   cold start only (chrome: `--window-size` + CDP `setWindowBounds`; firefox:
   `--width/--height` via the daemon's `--launch` arg; safari: WebDriver
   `window/rect`). `session.json` `config.launch` records what a browser started with.
-- **MCP server:** `agent-controller mcp` (stdio) exposes the 7 verbs as tools
-  (each takes a `backend` arg). Registered with Claude Code at user scope
-  (`claude mcp add agent-controller -- agent-controller mcp`). No re-registration
-  needed when backends change; just reinstall the binary and restart the session.
+- **Agent use:** CLI only. Agents run it through their shell tool; `--help`
+  describes the snapshot → act → snapshot loop and `guidance [backend]` prints
+  each backend's operating notes (`app/src/guidance.rs`). The former stdio
+  server mode was removed (one copy per agent session piled up).
 - **Install:** `install.sh` — remote one-liner (`curl … | bash`, clones+builds)
   and from-checkout; `--install-deps`, `--debug`, `PREFIX`. Needs Rust + `protoc`
   (macOS only). See `docs/install.md`.
@@ -104,8 +104,8 @@ abstracted so every target inherits a common interface.
 
 - Verified live on macOS: mac (incl. bold-in-TextEdit), ios-sim (Settings nav),
   firefox + chrome (example.com → IANA; **both signed into ListedKit via email
-  OTP fetched through email-mcp**), safari (example.com nav), displays, doctor,
-  MCP round-trip.
+  OTP fetched through the email tooling**), safari (example.com nav), displays,
+  doctor.
 - Pending (need the right machine/tool): android-emu runtime (adb + AVD); the
   **windows** backend's compile/run (build on Windows, iterate on `windows`-crate
   API mismatches).

@@ -41,11 +41,15 @@ Then:
 agent-controller doctor       # check/grant per-backend permissions
 ```
 
-## MCP
+## Driving it from an agent
 
-`agent-controller mcp` exposes the backends as MCP tools (`navigate`, `snapshot`,
-`click`, `type`, `press`, `scroll`, `screenshot`). Register with Claude Code:
+agent-controller is CLI-only: agents call it through their shell tool.
 
 ```sh
-claude mcp add agent-controller -- agent-controller mcp
+agent-controller --help             # the snapshot → act → snapshot workflow
+agent-controller guidance chrome    # one backend's operating notes (omit for all)
+agent-controller --backend chrome --session work navigate https://example.com
+agent-controller --backend chrome --session work --json snapshot
 ```
+
+Add `--json` to any verb for one machine-readable object per call.

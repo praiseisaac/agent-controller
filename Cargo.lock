@@ -40,7 +40,6 @@ dependencies = [
  "agent-controller-safari",
  "agent-controller-windows",
  "anyhow",
- "base64",
  "clap",
  "libc",
  "serde_json",

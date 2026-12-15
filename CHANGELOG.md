@@ -9,6 +9,12 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Removed
+- **The `mcp` server mode.** agent-controller is now CLI-only: `agent-controller
+  mcp` is an unknown subcommand. Every Claude session started its own copy, and
+  they piled up. Everything the MCP tools did is available from the CLI (below);
+  remove any `claude mcp add agent-controller …` registration.
+
 ### Changed
 - **Chrome: the realistic cursor runs in an isolated world.** Its script and
   state are no longer in the page's main world (`window.__acCursor`,
@@ -18,6 +24,15 @@ The running binary reports its version with `agent-controller --version`
   elements.
 
 ### Added
+- **`guidance [backend]`.** Prints the operating notes for one backend, or all
+  of them (`--json`: `{"ok":true,"backend":…,"text":…}`). `--help` now
+  describes the snapshot → act → snapshot workflow.
+- **`navigate`**, a visible alias of `use`.
+- **`--json` on every verb.** use/click/type/press/scroll/menu/upload print
+  `{"ok":true,"message":…,"session":…}` plus the verb's own fields; screenshot
+  adds `path`/`format`/`bytes`; `status`, `version` and `doctor` (both modes)
+  include `"ok":true`. Errors under `--json` print `{"ok":false,"error":…}` on
+  stdout and exit 1.
 - **Chrome: realistic input (`AGENT_CONTROLLER_REALISTIC=1`).** Clicks glide a
   pointer along a curved, eased path (long moves overshoot and settle) and wait
   a short beat before pressing with real mouse events; typing comes one key at a

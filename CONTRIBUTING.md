@@ -6,14 +6,14 @@ Thanks for your interest in `agent-controller`!
 
 A Cargo workspace: a backend-agnostic `agent-controller-core` defines the
 `Controller` trait + factory interface + session store; each backend is its own
-crate; the `agent-controller` binary wires them together (CLI + MCP server). See
+crate; the `agent-controller` binary wires them together into the CLI. See
 [docs/architecture.md](docs/architecture.md).
 
 ## Add a new backend
 
 This is the most common contribution — teaching the tool to drive a new target
 (an app, device, emulator, or browser). It's two trait impls in a new crate plus
-a one-line registry edit; the CLI and MCP server then support it for free.
+a one-line registry edit; the CLI then supports it for free.
 
 → **[docs/adding-a-controller.md](docs/adding-a-controller.md)** (step-by-step,
 with a copy-pasteable skeleton).
@@ -60,7 +60,7 @@ Versions are semver, set once in the workspace `Cargo.toml`
 4. Users install a tagged version with
    `AGENT_CONTROLLER_REF=vX.Y.Z` (see [docs/install.md](docs/install.md)).
 
-Pre-1.0, a minor bump may include breaking CLI/MCP changes; call them out under
+Pre-1.0, a minor bump may include breaking CLI changes; call them out under
 a `### Changed` or `### Removed` heading.
 
 ## Verifying a change

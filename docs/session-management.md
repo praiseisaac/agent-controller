@@ -116,7 +116,7 @@ headless = true
 Precedence, lowest to highest: built-in defaults → `[launch]` → `[launch.<backend>]`
 → env (`AGENT_CONTROLLER_WINDOW_SIZE=WxH`, `AGENT_CONTROLLER_WINDOW_POSITION=X,Y`,
 `AGENT_CONTROLLER_HEADLESS=1`) → per-call flags (`--window-size`,
-`--window-position`, `--headless`; MCP `window_size` / `headless` args). The
+`--window-position`, `--headless`). The
 factory resolves this once per invocation into `Options.launch`, so backends
 never read the file or environment. Unknown keys are an error, not ignored.
 
