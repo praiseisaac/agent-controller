@@ -76,8 +76,13 @@ abstracted so every target inherits a common interface.
 
 - **CLI:** `use` (alias `navigate`)`/snapshot/click/type/press/scroll/screenshot/menu/upload/status` +
   `sessions`, `session show|rm|path|prune`, `config show|init|path`, `displays`,
-  `doctor`, `guidance [backend]`. Every verb prints one JSON object under `--json`;
-  errors print `{"ok":false,"error":…}`.
+  `doctor` (`--no-prompt` to only read), `guidance [backend]`, `version`. Every verb
+  prints one JSON object under `--json`; errors print `{"ok":false,"error":…}`.
+- **Versioning:** semver in the workspace `Cargo.toml` (0.2.0), `app/build.rs`
+  stamps git sha (+`-dirty`) and build date (`SOURCE_DATE_EPOCH` honoured);
+  `--version`/`version --json`/`status --json` expose it.
+  `CHANGELOG.md` (Keep a Changelog), tags `vX.Y.Z`, release steps in
+  `CONTRIBUTING.md`; `install.sh` pins a tag via `AGENT_CONTROLLER_REF`.
 - **Browser launch config:** `core::config::LaunchConfig` (width/height/x/y/
   headless/args), layered `<home>/config.toml` (`[launch]`, `[launch.<backend>]`)
   → env → `--window-size`/`--window-position`/`--headless`. Default 1360x800 (~1.7:1); one dimension derives the other at that

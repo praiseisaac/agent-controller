@@ -35,7 +35,11 @@ From a checkout:
 ./install.sh                  # build (release) + install to ~/bin
 PREFIX=/usr/local/bin ./install.sh
 agent-controller doctor       # check/grant per-backend permissions
+agent-controller --version    # what's installed: semver (git commit, build date)
 ```
+
+Releases are tagged `vX.Y.Z`; see [CHANGELOG.md](CHANGELOG.md). Pin one with
+`AGENT_CONTROLLER_REF=v0.2.0` when running the one-liner.
 
 ### Windows
 
@@ -282,6 +286,7 @@ agent-controller --backend mac --app TextEdit press "Cmd+B"   # bold the selecti
 agent-controller --backend mac --app Finder snapshot
 agent-controller displays            # screen bounds + backing scale
 agent-controller doctor              # check/grant permissions
+agent-controller --backend mac doctor --no-prompt --json   # read only: never prompts, never opens a window
 ```
 
 ### Coordinate model (multi-screen / Retina)
@@ -300,7 +305,7 @@ pixel read off a screenshot back to a click point, divide by that display's
 ### Permissions
 
 - **Accessibility** — required for AX read + input. Grant it to your *terminal
-  app* (e.g. iTerm/Terminal) in System Settings ▸ Privacy & Security ▸
+  app* or agent launcher named by macOS in System Settings ▸ Privacy & Security ▸
   Accessibility. Without it, AX commands error with a clear message.
 - **Screen Recording** — required for `screenshot`.
 

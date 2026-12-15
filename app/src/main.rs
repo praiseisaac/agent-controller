@@ -2,6 +2,8 @@
 //! with per-item persistent sessions. Every backend plugs in via the factory
 //! registry; the CLI is the only interface (agents drive it via a shell).
 
+mod disclaim;
+mod doctor;
 mod factory;
 mod guidance;
 
@@ -29,10 +31,27 @@ rules, upload method, instance targeting) before automating it; `guidance` alone
 Add --json to any verb for machine-readable output; errors print {\"ok\":false,\"error\":…}
 on stdout and exit 1. `<verb> --help` for each verb's arguments.";
 
+/// Semantic version from the workspace `Cargo.toml`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Git commit (short sha, `-dirty` if the tree had changes) captured by `build.rs`.
+pub const GIT_DESC: &str = env!("AGENT_CONTROLLER_GIT_DESC");
+/// Build date (UTC, `YYYY-MM-DD`) captured by `build.rs`.
+pub const BUILD_DATE: &str = env!("AGENT_CONTROLLER_BUILD_DATE");
+/// `0.2.0 (abc123def, 2026-09-24)` — what `--version` and `version` print.
+pub const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("AGENT_CONTROLLER_GIT_DESC"),
+    ", ",
+    env!("AGENT_CONTROLLER_BUILD_DATE"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     name = "agent-controller",
     about = "Drive apps/devices for agents",
+    version = LONG_VERSION,
     long_about = LONG_ABOUT,
     after_help = AFTER_HELP
 )]
@@ -88,6 +107,8 @@ struct Cli {
     command: Command,
 }
 
+/// A disclaiming build runs every one of these responsible for itself, unless it is in
+/// `runs_in_place`: a variant added here disclaims until someone shows it touches no grant.
 #[derive(Subcommand)]
 enum Command {
     /// Open a target: a URL, a bundle id to launch, or `home`.
@@ -121,8 +142,18 @@ enum Command {
     Status,
     /// List displays with bounds + backing scale (for pixel↔point mapping).
     Displays,
-    /// Check macOS permissions and guide through granting them.
-    Doctor,
+    /// Check macOS permissions and guide through granting them (prompts and opens
+    /// System Settings for what is missing). `--no-prompt` only reads.
+    Doctor {
+        /// Read only, never prompt: preflight checks for --backend's needs, no request,
+        /// no System Settings, no window. Lists the checks it skipped.
+        #[arg(long)]
+        no_prompt: bool,
+        /// With --no-prompt and --backend safari: run the Safari Remote Automation probe,
+        /// which briefly opens a Safari window.
+        #[arg(long, requires = "no_prompt")]
+        probe_safari: bool,
+    },
     /// Print best-practice notes for driving a backend (all backends if omitted).
     Guidance { backend: Option<String> },
     /// List all sessions.
@@ -133,7 +164,13 @@ enum Command {
     /// Show or initialise the user config (browser launch settings).
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Print the version, git commit, build date, and platform (`--json` for a record).
+    Version,
     /// Internal: run the firefox BiDi daemon (not for direct use).
+    /// Internal: which process macOS holds responsible for this one (a read; run responsible
+    /// for itself in any build, so the mechanism can be checked).
+    #[command(name = "__responsibility", hide = true)]
+    Responsibility,
     #[command(name = "__firefox-daemon", hide = true)]
     FirefoxDaemon {
         #[arg(long)]
@@ -195,7 +232,24 @@ async fn main() {
     }
 }
 
+/// The calls a disclaiming build runs where it is: a closed list of those that touch no macOS
+/// grant (they print, or read and write the session store and the config file). Any other
+/// call, including one added later, runs responsible for itself (disclaim.rs; fleet's
+/// SECAUDIT C1 on #5: a call missed from a list of grant users ran on another process's grant).
+fn runs_in_place(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Version | Command::Guidance { .. } | Command::Sessions | Command::Session(_) | Command::Config(_)
+    )
+}
+
 async fn run(cli: Cli) -> Result<()> {
+    // in a build made to (disclaim.rs), every call but the closed list in `runs_in_place` runs
+    // responsible for itself; `__responsibility`, a read, always does, so it is testable
+    let is_probe = matches!(cli.command, Command::Responsibility);
+    disclaim::ensure_own_responsibility(
+        is_probe || (disclaim::BUILT_TO_DISCLAIM && !runs_in_place(&cli.command)),
+    )?;
     let store = SessionStore::discover(cli.home.clone())?;
 
     // These commands don't need a controller.
@@ -203,6 +257,11 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Sessions => return list_sessions(&store, cli.json),
         Command::Session(sub) => return session_cmd(&store, sub, cli.json),
         Command::Config(sub) => return config_cmd(&store, sub, &cli),
+        Command::Version => return version_cmd(cli.json),
+        Command::Responsibility => {
+            println!("{}", disclaim::responsibility_record());
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         Command::Displays => {
             let displays = agent_controller_mac::displays();
@@ -226,7 +285,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
         #[cfg(not(target_os = "macos"))]
         Command::Displays => return Err(anyhow::anyhow!("`displays` is macOS-only")),
-        Command::Doctor => return doctor(cli.json).await,
+        Command::Doctor {
+            no_prompt: true,
+            probe_safari,
+        } => return doctor_no_prompt(cli.backend.parse()?, *probe_safari, cli.json).await,
+        Command::Doctor { .. } => return doctor(cli.json).await,
         Command::Guidance { backend } => return print_guidance(backend.as_deref(), cli.json),
         Command::FirefoxDaemon {
             session,
@@ -341,7 +404,7 @@ async fn run(cli: Cli) -> Result<()> {
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::json!({"ok": true, "backend": backend.as_str(), "session": id, "target": ctrl.target(), "capabilities": caps})
+                    serde_json::json!({"ok": true, "backend": backend.as_str(), "session": id, "target": ctrl.target(), "capabilities": caps, "version": VERSION})
                 );
             } else {
                 println!(
@@ -356,12 +419,41 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Sessions
         | Command::Session(_)
         | Command::Config(_)
+        | Command::Version
         | Command::Displays
-        | Command::Doctor
+        | Command::Doctor { .. }
+        | Command::Responsibility
         | Command::Guidance { .. }
         | Command::FirefoxDaemon { .. } => {
             unreachable!("handled above")
         }
+    }
+    Ok(())
+}
+
+/// Build provenance as a JSON record (also the shape `version --json` prints).
+pub fn version_info() -> serde_json::Value {
+    serde_json::json!({
+        "name": "agent-controller",
+        "version": VERSION,
+        "git": GIT_DESC,
+        "build_date": BUILD_DATE,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+    })
+}
+
+fn version_cmd(json: bool) -> Result<()> {
+    if json {
+        let mut v = version_info();
+        v["ok"] = serde_json::json!(true);
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        println!(
+            "agent-controller {LONG_VERSION} {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
     }
     Ok(())
 }
@@ -516,6 +608,54 @@ fn session_cmd(store: &SessionStore, sub: &SessionCmd, json: bool) -> Result<()>
     Ok(())
 }
 
+// ── doctor --no-prompt ── (only preflight reads from here to the end marker: doctor.rs's test checks it)
+#[cfg(target_os = "macos")]
+struct MacPreflight;
+#[cfg(target_os = "macos")]
+impl doctor::Preflight for MacPreflight {
+    fn accessibility(&self) -> bool {
+        agent_controller_mac::setup::ax_trusted()
+    }
+    fn screen_recording(&self) -> bool {
+        agent_controller_mac::setup::screen_recording_ok()
+    }
+}
+#[cfg(not(target_os = "macos"))]
+struct MacPreflight;
+#[cfg(not(target_os = "macos"))]
+impl doctor::Preflight for MacPreflight {
+    fn accessibility(&self) -> bool {
+        false
+    }
+    fn screen_recording(&self) -> bool {
+        false
+    }
+}
+
+async fn doctor_no_prompt(backend: Backend, probe_safari: bool, json: bool) -> Result<()> {
+    let (run, skipped) = doctor::plan(backend, probe_safari, cfg!(target_os = "macos"));
+    // the Safari probe, only when the plan has it: --probe-safari on the safari backend
+    #[cfg(target_os = "macos")]
+    let safari = if run.contains(&doctor::Check::SafariRemoteAutomation) {
+        Some(agent_controller_safari::remote_automation_status().await)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "macos"))]
+    let safari = None;
+    let mut rec = doctor::report(backend, &run, &skipped, &MacPreflight, safari);
+    if backend == Backend::Mac && cfg!(target_os = "macos") {
+        rec["permission_identity"] = disclaim::responsibility_record();
+    }
+    if json {
+        println!("{rec}");
+    } else {
+        print!("{}", doctor::text(&rec));
+    }
+    Ok(())
+}
+// ── end doctor --no-prompt ──
+
 #[cfg(not(target_os = "macos"))]
 async fn doctor(json: bool) -> Result<()> {
     if json {
@@ -553,6 +693,7 @@ async fn doctor(json: bool) -> Result<()> {
                 "safari_remote_automation": remote_automation,
                 "ok": true,
                 "ready": ax && screen,
+                "permission_identity": disclaim::responsibility_record(),
             })
         );
         return Ok(());
@@ -560,6 +701,7 @@ async fn doctor(json: bool) -> Result<()> {
 
     let mark = |b: bool| if b { "granted ✓" } else { "NOT granted ✗" };
     println!("agent-controller doctor — macOS permissions\n");
+    print!("{}", doctor::permission_identity_text(&disclaim::responsibility_record()));
     println!("  Accessibility (mac)          : {}", mark(ax));
     println!("  Screen Recording (mac)       : {}", mark(screen));
     println!(
@@ -579,14 +721,14 @@ async fn doctor(json: bool) -> Result<()> {
         println!("  Triggering the system prompt and opening the settings pane…");
         setup::ax_request();
         open_settings("Privacy_Accessibility");
-        println!("  Enable your terminal app (e.g. iTerm) there, then re-run `agent-controller doctor`.\n");
+        println!("  Enable the controlling app named by macOS there, then re-run `agent-controller --backend mac doctor --no-prompt`.\n");
     }
     if !screen {
         println!("• Screen Recording (required for mac screenshots)");
         println!("  Triggering the prompt and opening the settings pane…");
         setup::screen_recording_request();
         open_settings("Privacy_ScreenCapture");
-        println!("  Enable your terminal app there, then re-run `agent-controller doctor`.\n");
+        println!("  Enable the controlling app named by macOS there, then re-run `agent-controller --backend mac doctor --no-prompt`.\n");
     }
     if safaridriver && !remote_automation {
         println!("• Safari Remote Automation (required for the safari backend)");
@@ -660,4 +802,51 @@ fn print_guidance(backend: Option<&str>, json: bool) -> Result<()> {
         println!("{text}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(argv: &[&str]) -> Command {
+        Cli::try_parse_from(std::iter::once("agent-controller").chain(argv.iter().copied()))
+            .unwrap()
+            .command
+    }
+
+    #[test]
+    fn only_a_closed_list_runs_in_place() {
+        for argv in [
+            &["version"][..],
+            &["guidance"],
+            &["guidance", "chrome"],
+            &["sessions"],
+            &["--backend", "mac", "sessions"],
+            &["session", "show", "chrome/x"],
+            &["session", "path", "chrome/x"],
+            &["session", "rm", "chrome/x"],
+            &["session", "prune"],
+            &["config", "show"],
+            &["config", "init"],
+        ] {
+            assert!(runs_in_place(&parsed(argv)), "{argv:?}");
+        }
+        // everything else disclaims, on every backend: displays was missed by a list of
+        // grant users once, and would have run on the spawner's grant
+        for argv in [
+            &["displays"][..],
+            &["doctor"],
+            &["--backend", "chrome", "navigate", "http://x"],
+            &["status"],
+            &["snapshot"],
+            &["screenshot"],
+            &["--backend", "chrome", "use", "http://x"],
+            &["--backend", "ios-sim", "click", ""],
+            &["--backend", "mac", "click", ""],
+            &["--backend", "mac", "menu", "File>New"],
+            &["__responsibility"],
+        ] {
+            assert!(!runs_in_place(&parsed(argv)), "{argv:?}");
+        }
+    }
 }
