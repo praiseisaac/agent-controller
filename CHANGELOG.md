@@ -9,6 +9,16 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Added
+- **chrome: a headless-only browser, `$AGENT_CONTROLLER_HEADLESS_CHROME_BIN`.**
+  A headless launch runs it when it is set and the file exists (before
+  `$CHROME_BIN` and the installed Chrome); a headed launch never reads it.
+  Point it at Chrome for Testing's `chrome-headless-shell`: on macOS each launch
+  of `/Applications/Google Chrome.app` leaves a code-sign clone of the whole app
+  (~2.2 GiB) under `/private/var/folders/…/X/com.google.Chrome.code_sign_clone/`
+  that is never removed; the headless shell leaves none. A set but missing path
+  falls back to today's choice.
+
 ### Security
 - **An `@ref` is only letters, digits, `_` or `-`** (1–64). `Locator::parse`
   now returns `Result` and refuses any other ref, and the CLI and MCP parse the

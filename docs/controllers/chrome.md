@@ -34,6 +34,10 @@ don't keep the launching CLI's pipe/process-group alive.
 - Google Chrome installed (`/Applications/Google Chrome.app`), Chromium, or
   Chrome Canary — or set `$CHROME_BIN`. No permission prompts; launched
   automatically with an isolated `--user-data-dir`.
+- Headless launches only: `$AGENT_CONTROLLER_HEADLESS_CHROME_BIN` names a
+  browser used before `$CHROME_BIN` (e.g. Chrome for Testing's
+  `chrome-headless-shell`, which leaves no macOS code-sign clone per launch).
+  Headed launches never read it; a missing path falls back to the above.
 
 ## Session / persistence model
 
