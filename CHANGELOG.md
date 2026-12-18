@@ -26,6 +26,8 @@ The running binary reports its version with `agent-controller --version`
     `browser crashed again within 10 min (…): environment, not the app`.
   Which browser starts, and its flags, are unchanged. The session record also
   keeps the page's URL and when it was last used (`config.url`, `config.seen`).
+  Only an http, https or file URL is ever restored, and `crashes.jsonl` is
+  opened with `O_NOFOLLOW` and mode 0600.
 
 ### Added
 - **chrome: a headless-only browser, `$AGENT_CONTROLLER_HEADLESS_CHROME_BIN`.**

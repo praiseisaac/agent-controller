@@ -87,20 +87,28 @@ pub fn again(kind: Kind, earlier: usize) -> String {
 }
 
 /// Append one line to the crash log; a log that cannot be written is not an error.
+/// Never through a link at the log's path, and private to its owner (SECAUDIT2 AC19.2).
 pub fn append(log: &std::path::Path, line: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log)
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut f) = o.open(log) {
         let _ = writeln!(f, "{line}");
     }
 }
 
-/// A URL worth going back to: never a blank page.
+/// Only a page's own: http, https or file, never a blank page nor a
+/// browser-internal one sent over CDP (SECAUDIT2 AC19.1).
 pub fn restorable(url: &str) -> bool {
-    !url.is_empty() && url != "about:blank" && !url.starts_with("chrome-error:")
+    let lower = url.trim_start().to_ascii_lowercase();
+    ["http://", "https://", "file://"]
+        .iter()
+        .any(|p| lower.starts_with(p))
 }
 
 #[cfg(test)]
@@ -153,5 +161,36 @@ mod tests {
         assert!(
             !restorable("about:blank") && !restorable("") && restorable("http://localhost:3000/a")
         );
+        for u in [
+            "chrome://settings",
+            "chrome-error://x",
+            "devtools://d",
+            "javascript:alert(1)",
+            "data:text/html,x",
+        ] {
+            assert!(!restorable(u), "{u}");
+        }
+        assert!(restorable("file:///tmp/demo.html") && restorable("HTTP://A/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_private_and_never_written_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ac-crash-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join(LOG);
+        append(&log, "one");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\n");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "").unwrap();
+        let linked = dir.join("linked.jsonl");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+        append(&linked, "two");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
