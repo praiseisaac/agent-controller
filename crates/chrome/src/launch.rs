@@ -43,23 +43,45 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     cmd.spawn()
 }
 
-pub fn find_chrome() -> Option<String> {
-    if let Ok(p) = std::env::var("CHROME_BIN") {
-        if std::path::Path::new(&p).exists() {
-            return Some(p);
-        }
-    }
-    DEFAULT_CHROME_PATHS
-        .iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .map(|p| p.to_string())
+/// A browser used only for headless launches (`AGENT_CONTROLLER_HEADLESS=1`,
+/// `--headless`), e.g. Chrome for Testing's `chrome-headless-shell`. Headed
+/// launches never read it: they keep `$CHROME_BIN` or the installed Chrome.
+pub const ENV_HEADLESS_CHROME_BIN: &str = "AGENT_CONTROLLER_HEADLESS_CHROME_BIN";
+
+pub fn find_chrome(headless: bool) -> Option<String> {
+    pick_chrome(
+        headless,
+        |k| std::env::var(k).ok(),
+        |p| std::path::Path::new(p).exists(),
+    )
+}
+
+/// The browser a launch runs: for a headless launch the headless-only binary
+/// when it is set and exists, then `$CHROME_BIN` when it exists, then the first
+/// installed default. A set but missing path is passed over, never an error.
+fn pick_chrome(
+    headless: bool,
+    env: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let headless_bin = if headless {
+        env(ENV_HEADLESS_CHROME_BIN)
+    } else {
+        None
+    };
+    headless_bin
+        .into_iter()
+        .chain(env("CHROME_BIN"))
+        .filter(|p| !p.is_empty())
+        .chain(DEFAULT_CHROME_PATHS.iter().map(|p| p.to_string()))
+        .find(|p| exists(p))
 }
 
 /// Launch Chrome with `--remote-debugging-port` and an isolated profile, sized
 /// per `launch`, then wait until the CDP HTTP endpoint is up. Left running
 /// after this process exits.
 pub async fn launch(port: u16, profile_dir: PathBuf, launch: &LaunchConfig) -> Result<Option<u32>> {
-    let bin = find_chrome()
+    let bin = find_chrome(launch.is_headless())
         .ok_or_else(|| anyhow!("Chrome not found. Set $CHROME_BIN or install Google Chrome."))?;
     crate::port::check_profile_dir(&profile_dir).map_err(|e| anyhow!(e))?;
     // Fail closed before anything starts: without lsof, the launched Chrome
@@ -185,4 +207,57 @@ pub async fn page_ws(port: u16) -> Result<String> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| anyhow!("no page target available"))
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::*;
+
+    const SHELL: &str = "/cache/chrome-headless-shell";
+    const BIN: &str = "/opt/chrome";
+
+    fn pick(headless: bool, vars: &[(&str, &str)], present: &[&str]) -> Option<String> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let present: Vec<String> = present.iter().map(|p| p.to_string()).collect();
+        pick_chrome(
+            headless,
+            |k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+            |p| present.iter().any(|q| q == p),
+        )
+    }
+
+    #[test]
+    fn a_headless_launch_takes_the_headless_binary_first() {
+        let vars = [(ENV_HEADLESS_CHROME_BIN, SHELL), ("CHROME_BIN", BIN)];
+        assert_eq!(pick(true, &vars, &[SHELL, BIN]).as_deref(), Some(SHELL));
+    }
+
+    #[test]
+    fn a_headed_launch_never_takes_the_headless_binary() {
+        let vars = [(ENV_HEADLESS_CHROME_BIN, SHELL)];
+        let installed = DEFAULT_CHROME_PATHS[0];
+        assert_eq!(
+            pick(false, &vars, &[SHELL, installed]).as_deref(),
+            Some(installed)
+        );
+        assert_eq!(pick(false, &vars, &[SHELL]), None);
+        let vars = [(ENV_HEADLESS_CHROME_BIN, SHELL), ("CHROME_BIN", BIN)];
+        assert_eq!(pick(false, &vars, &[SHELL, BIN]).as_deref(), Some(BIN));
+    }
+
+    #[test]
+    fn a_missing_or_empty_headless_binary_falls_back_to_today() {
+        let installed = DEFAULT_CHROME_PATHS[0];
+        let vars = [(ENV_HEADLESS_CHROME_BIN, SHELL), ("CHROME_BIN", BIN)];
+        assert_eq!(pick(true, &vars, &[BIN]).as_deref(), Some(BIN));
+        let vars = [(ENV_HEADLESS_CHROME_BIN, "")];
+        assert_eq!(
+            pick(true, &vars, &["", installed]).as_deref(),
+            Some(installed)
+        );
+        assert_eq!(pick(true, &[], &[installed]).as_deref(), Some(installed));
+    }
 }
