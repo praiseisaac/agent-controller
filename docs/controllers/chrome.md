@@ -112,6 +112,11 @@ agent-controller --backend chrome --session work use github.com
 ## Limitations & troubleshooting
 
 - **Chrome not found** → install Chrome or set `$CHROME_BIN`.
+- **"renderer crashed, reloaded <url>" / "browser exited, relaunched at <url>"**
+  on stderr → the page's renderer (or the whole browser) died since the last
+  call, usually under memory pressure; it was recovered once and logged to the
+  session's `crashes.jsonl`. A second within 10 min fails the call as
+  "environment, not the app".
 - If launched alongside your everyday Chrome, this uses a separate profile/port,
   so it won't touch your normal browsing session.
 - Network interception (`Network.*`) is available in CDP but not yet exposed as a

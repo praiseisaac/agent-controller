@@ -9,6 +9,24 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Fixed
+- **chrome: a browser that crashed between calls is said, recovered once, and
+  logged.** A renderer killed between two calls (macOS does this under memory
+  pressure and leaves no crash report) used to leave the next call on a dead
+  page, where every command hung or the tab read as blank. A Chrome that died
+  whole was relaunched at `about:blank` without a word. Now the next call:
+  - sees a crashed renderer (`Inspector.targetCrashed`, which a crashed page
+    sends in reply to `Inspector.enable` and a busy one does not), reloads it,
+    and prints `agent-controller: renderer crashed, reloaded <url>`;
+  - sees a browser that is gone though the session used it within 10 min,
+    relaunches it at the page's last URL, and prints
+    `agent-controller: browser exited, relaunched at <url>`;
+  - appends `{"at","kind","url"}` to the session's `crashes.jsonl`;
+  - on a second crash within 10 min still recovers, then fails the call with
+    `browser crashed again within 10 min (…): environment, not the app`.
+  Which browser starts, and its flags, are unchanged. The session record also
+  keeps the page's URL and when it was last used (`config.url`, `config.seen`).
+
 ### Added
 - **chrome: a headless-only browser, `$AGENT_CONTROLLER_HEADLESS_CHROME_BIN`.**
   A headless launch runs it when it is set and the file exists (before
