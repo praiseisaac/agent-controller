@@ -9,6 +9,36 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Fixed
+- **chrome: a browser that crashed between calls is said, recovered once, and
+  logged.** A renderer killed between two calls (macOS does this under memory
+  pressure and leaves no crash report) used to leave the next call on a dead
+  page, where every command hung or the tab read as blank. A Chrome that died
+  whole was relaunched at `about:blank` without a word. Now the next call:
+  - sees a crashed renderer (`Inspector.targetCrashed`, which a crashed page
+    sends in reply to `Inspector.enable` and a busy one does not), reloads it,
+    and prints `agent-controller: renderer crashed, reloaded <url>`;
+  - sees a browser that is gone though the session used it within 10 min,
+    relaunches it at the page's last URL, and prints
+    `agent-controller: browser exited, relaunched at <url>`;
+  - appends `{"at","kind","url"}` to the session's `crashes.jsonl`;
+  - on a second crash within 10 min still recovers, then fails the call with
+    `browser crashed again within 10 min (…): environment, not the app`.
+  Which browser starts, and its flags, are unchanged. The session record also
+  keeps the page's URL and when it was last used (`config.url`, `config.seen`).
+  Only an http, https or file URL is ever restored, and `crashes.jsonl` is
+  opened with `O_NOFOLLOW` and mode 0600.
+
+### Added
+- **chrome: a headless-only browser, `$AGENT_CONTROLLER_HEADLESS_CHROME_BIN`.**
+  A headless launch runs it when it is set and the file exists (before
+  `$CHROME_BIN` and the installed Chrome); a headed launch never reads it.
+  Point it at Chrome for Testing's `chrome-headless-shell`: on macOS each launch
+  of `/Applications/Google Chrome.app` leaves a code-sign clone of the whole app
+  (~2.2 GiB) under `/private/var/folders/…/X/com.google.Chrome.code_sign_clone/`
+  that is never removed; the headless shell leaves none. A set but missing path
+  falls back to today's choice.
+
 ### Security
 - **An `@ref` is only letters, digits, `_` or `-`** (1–64). `Locator::parse`
   now returns `Result` and refuses any other ref, and the CLI and MCP parse the
@@ -30,6 +60,17 @@ The running binary reports its version with `agent-controller --version`
   opened. Other backends report `select: false` and return an error.
 
 ### Fixed
+- **ios-sim builds without an installed protoc.** Its build script compiles
+  `idb.proto` with the protoc bundled by `protoc-bin-vendored` (3.3, protoc
+  36.2) unless `PROTOC` names one, so a broken Homebrew protoc (abseil
+  upgraded under protoc 29.3) no longer fails the build. An explicit, non-empty
+  `PROTOC` still wins. The descriptor set for `idb.proto` is byte-identical
+  from Homebrew's protoc 35.0 and the bundled 36.2, so the generated code is
+  unchanged.
+  The bundled protoc sits behind the `vendored-protoc` feature (on by default,
+  on both `agent-controller` and `agent-controller-ios-sim`): a build with
+  `--no-default-features` leaves its prebuilt binaries out of the dependency
+  graph, and then needs `PROTOC`.
 - **A click works on an SVG element.** `click @ref`, `css:`, a label or a role
   threw `el.click is not a function` on an SVG `<path>`, `<circle>` or `<g>`
   (`click()` exists only on HTML elements), in chrome, firefox and safari.

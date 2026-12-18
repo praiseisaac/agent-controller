@@ -34,6 +34,10 @@ don't keep the launching CLI's pipe/process-group alive.
 - Google Chrome installed (`/Applications/Google Chrome.app`), Chromium, or
   Chrome Canary — or set `$CHROME_BIN`. No permission prompts; launched
   automatically with an isolated `--user-data-dir`.
+- Headless launches only: `$AGENT_CONTROLLER_HEADLESS_CHROME_BIN` names a
+  browser used before `$CHROME_BIN` (e.g. Chrome for Testing's
+  `chrome-headless-shell`, which leaves no macOS code-sign clone per launch).
+  Headed launches never read it; a missing path falls back to the above.
 
 ## Session / persistence model
 
@@ -108,6 +112,11 @@ agent-controller --backend chrome --session work use github.com
 ## Limitations & troubleshooting
 
 - **Chrome not found** → install Chrome or set `$CHROME_BIN`.
+- **"renderer crashed, reloaded <url>" / "browser exited, relaunched at <url>"**
+  on stderr → the page's renderer (or the whole browser) died since the last
+  call, usually under memory pressure; it was recovered once and logged to the
+  session's `crashes.jsonl`. A second within 10 min fails the call as
+  "environment, not the app".
 - If launched alongside your everyday Chrome, this uses a separate profile/port,
   so it won't touch your normal browsing session.
 - Network interception (`Network.*`) is available in CDP but not yet exposed as a

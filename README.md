@@ -198,7 +198,9 @@ height = 900
 headless = true
 ```
 
-Env vars (`AGENT_CONTROLLER_WINDOW_SIZE=WxH`, `AGENT_CONTROLLER_HEADLESS=1`) and
+Env vars (`AGENT_CONTROLLER_WINDOW_SIZE=WxH`, `AGENT_CONTROLLER_HEADLESS=1`,
+`AGENT_CONTROLLER_HEADLESS_CHROME_BIN=<path>` — chrome's binary for headless
+launches only) and
 flags (`--window-size 1600x900`, `--window-position 0,0`, `--headless`; MCP
 `window_size` / `headless` args) override the file. Settings apply on cold start
 only; a running browser is never resized. Details:

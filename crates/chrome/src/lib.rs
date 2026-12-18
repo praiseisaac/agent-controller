@@ -19,13 +19,14 @@
 //!   Canonical guidance: `app/src/guidance.rs`.
 
 mod cdp;
+pub mod crash;
 mod launch;
 pub mod port;
 pub mod realistic;
 pub mod select;
 
 use agent_controller_core::{
-    anyhow, Backend, BackendFactory, Capabilities, Controller, Element, Identity, Image,
+    anyhow, now, Backend, BackendFactory, Capabilities, Controller, Element, Identity, Image,
     LaunchConfig, Locator, Options, Rect, Result, ScrollDir, SessionRecord, SessionStore, Snapshot,
 };
 use async_trait::async_trait;
@@ -673,7 +674,8 @@ impl BackendFactory for ChromeFactory {
         opts: &Options,
     ) -> Result<Box<dyn Controller>> {
         let name = rec.target.clone();
-        let profile_dir = store.paths(&rec.id)?.dir.join("profile");
+        let session_dir = store.paths(&rec.id)?.dir;
+        let profile_dir = session_dir.join("profile");
         port::check_profile_dir(&profile_dir).map_err(|e| anyhow!(e))?;
         let recorded = rec
             .config
@@ -702,6 +704,39 @@ impl BackendFactory for ChromeFactory {
         };
         let ws = launch::page_ws(port).await?;
         let cdp = CdpClient::connect(&ws).await?;
+        // A browser that crashed since the last call (crash.rs): said, recovered
+        // once, logged. Inspector.enable first: a crashed page answers it (with
+        // Inspector.targetCrashed before the reply) where Page.* would hang.
+        let _ = cdp
+            .send_within("Inspector.enable", json!({}), Duration::from_secs(5))
+            .await;
+        let at = now();
+        let seen = rec.config.get("seen").and_then(|v| v.as_u64());
+        let last_url = rec
+            .config
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| crash::restorable(u))
+            .map(str::to_string);
+        let crashed = if running && cdp.crashed() {
+            let _ = cdp
+                .send_within("Page.reload", json!({}), Duration::from_secs(15))
+                .await;
+            Some(crash::Kind::Renderer)
+        } else if crash::lost(running, recorded_browser.is_some(), seen, at) {
+            if let Some(u) = last_url.as_deref() {
+                let nav = json!({ "url": u });
+                let _ = cdp
+                    .send_within("Page.navigate", nav, Duration::from_secs(15))
+                    .await;
+            }
+            Some(crash::Kind::Browser)
+        } else {
+            None
+        };
+        if crashed.is_some() {
+            wait_answering(&cdp).await;
+        }
         // Page domain enables navigation lifecycle/screenshots.
         let _ = cdp.send("Page.enable", json!({})).await;
         if !running {
@@ -727,7 +762,28 @@ impl BackendFactory for ChromeFactory {
             .await
             .and_then(|w| port::browser_path(&w).map(str::to_string))
             .or(recorded_browser);
-        rec.config = json!({ "port": port, "launch": launched_with, "browser": browser });
+        // The page's URL as this call starts, and when: what a lost browser
+        // goes back to (crash.rs).
+        let url = cdp
+            .send_within("Target.getTargetInfo", json!({}), Duration::from_secs(5))
+            .await
+            .ok()
+            .and_then(|v| v["targetInfo"]["url"].as_str().map(str::to_string))
+            .filter(|u| crash::restorable(u))
+            .or(last_url);
+        rec.config = json!({
+            "port": port, "launch": launched_with, "browser": browser, "url": url, "seen": at
+        });
+        if let Some(kind) = crashed {
+            let shown = url.as_deref().unwrap_or("about:blank");
+            eprintln!("{}", kind.line(shown));
+            let log = session_dir.join(crash::LOG);
+            let earlier = crash::recent(&std::fs::read_to_string(&log).unwrap_or_default(), at);
+            crash::append(&log, &crash::entry(kind, shown, at));
+            if earlier > 0 {
+                return Err(anyhow!(crash::again(kind, earlier)));
+            }
+        }
         let realistic =
             if realistic::enabled(std::env::var(realistic::ENV_REALISTIC).ok().as_deref()) {
                 let seed =
@@ -746,6 +802,20 @@ impl BackendFactory for ChromeFactory {
         };
         ctl.ensure_cursor().await;
         Ok(Box::new(ctl))
+    }
+}
+
+/// After a reload or a relaunch: until the page's renderer answers again
+/// (at most ~15 s), so the command that follows does not hang on it.
+async fn wait_answering(cdp: &CdpClient) {
+    let one = || json!({ "expression": "1" });
+    for _ in 0..15 {
+        let r = cdp
+            .send_within("Runtime.evaluate", one(), Duration::from_secs(1))
+            .await;
+        if r.is_ok() {
+            return;
+        }
     }
 }
 

@@ -19,3 +19,7 @@ base64.workspace = true
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW for the session's crash log (crash.rs append, SECAUDIT2 AC19.2)
+libc = "0.2"
