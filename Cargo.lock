@@ -69,6 +69,7 @@ dependencies = [
  "async-trait",
  "base64",
  "futures-util",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
