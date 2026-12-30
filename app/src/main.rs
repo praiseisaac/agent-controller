@@ -79,6 +79,30 @@ struct Cli {
     #[arg(long, global = true)]
     headless: bool,
 
+    /// Chrome profile folder on cold start (--user-data-dir). Default: the
+    /// session's own isolated profile. Must not be a profile a running Chrome
+    /// holds. Relative paths are taken from the current directory.
+    #[arg(long, global = true, value_name = "DIR")]
+    user_data_dir: Option<PathBuf>,
+
+    /// Refuse every download (chrome). Applied on every call; once a session
+    /// denies downloads, it keeps denying them on resume.
+    #[arg(long, global = true)]
+    deny_downloads: bool,
+
+    /// Launch Chrome with --disable-extensions (cold start).
+    #[arg(long, global = true)]
+    disable_extensions: bool,
+
+    /// Launch Chrome with --disable-sync (cold start).
+    #[arg(long, global = true)]
+    disable_sync: bool,
+
+    /// Origins allowed to open Chrome's DevTools socket, comma-separated
+    /// (cold start). Default *.
+    #[arg(long, global = true, value_name = "ORIGINS")]
+    remote_allow_origins: Option<String>,
+
     /// Emit structured JSON instead of human text.
     #[arg(long, global = true)]
     json: bool,
@@ -445,7 +469,35 @@ fn launch_overrides(cli: &Cli) -> Result<LaunchConfig> {
     if cli.headless {
         l.headless = Some(true);
     }
+    if let Some(dir) = &cli.user_data_dir {
+        l.user_data_dir = Some(absolute_dir(dir)?);
+    }
+    if cli.deny_downloads {
+        l.deny_downloads = Some(true);
+    }
+    if cli.disable_extensions {
+        l.disable_extensions = Some(true);
+    }
+    if cli.disable_sync {
+        l.disable_sync = Some(true);
+    }
+    if let Some(s) = &cli.remote_allow_origins {
+        l.remote_allow_origins = Some(LaunchConfig::parse_origins(s)?);
+    }
     Ok(l)
+}
+
+/// A `--user-data-dir` value made absolute: `~/` expands to `$HOME`, a
+/// relative path is taken from the current directory.
+fn absolute_dir(dir: &std::path::Path) -> Result<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return Err(anyhow::anyhow!("--user-data-dir must not be empty"));
+    }
+    let dir = LaunchConfig::expand_home(dir);
+    if dir.is_absolute() {
+        return Ok(dir);
+    }
+    Ok(std::env::current_dir()?.join(dir))
 }
 
 fn config_cmd(store: &SessionStore, sub: &ConfigCmd, cli: &Cli) -> Result<()> {
@@ -514,6 +566,21 @@ fn config_cmd(store: &SessionStore, sub: &ConfigCmd, cli: &Cli) -> Result<()> {
                     w as f64 / h as f64,
                     l.is_headless()
                 );
+                if b == Backend::Chrome {
+                    let profile = l
+                        .user_data_dir
+                        .as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "per-session (isolated)".into());
+                    println!(
+                        "  {:<8} profile={profile}  deny_downloads={}  disable_extensions={}  disable_sync={}  remote_allow_origins={}",
+                        "",
+                        l.denies_downloads(),
+                        l.disables_extensions(),
+                        l.disables_sync(),
+                        l.remote_allow_origins_value()
+                    );
+                }
             }
         }
     }
@@ -734,6 +801,68 @@ fn ok(json: bool, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overrides(argv: &[&str]) -> Result<LaunchConfig> {
+        // A value clap itself refuses is an error too.
+        let cli =
+            Cli::try_parse_from(std::iter::once("agent-controller").chain(argv.iter().copied()))?;
+        launch_overrides(&cli)
+    }
+
+    #[test]
+    fn no_chrome_flags_leave_the_launch_layer_empty() {
+        assert_eq!(
+            overrides(&["--backend", "chrome", "status"]).unwrap(),
+            LaunchConfig::default()
+        );
+    }
+
+    #[test]
+    fn chrome_launch_flags_set_the_launch_layer() {
+        let l = overrides(&[
+            "--backend",
+            "chrome",
+            "--user-data-dir",
+            "/tmp/ac-prof",
+            "--deny-downloads",
+            "--disable-extensions",
+            "--disable-sync",
+            "--remote-allow-origins",
+            "http://localhost:3000,https://example.com",
+            "status",
+        ])
+        .unwrap();
+        assert_eq!(l.user_data_dir, Some(PathBuf::from("/tmp/ac-prof")));
+        assert_eq!(l.deny_downloads, Some(true));
+        assert_eq!(l.disable_extensions, Some(true));
+        assert_eq!(l.disable_sync, Some(true));
+        assert_eq!(
+            l.remote_allow_origins,
+            Some(vec![
+                "http://localhost:3000".to_string(),
+                "https://example.com".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn relative_profile_folder_is_made_absolute() {
+        let l = overrides(&["--user-data-dir", "rel/prof", "status"]).unwrap();
+        assert_eq!(
+            l.user_data_dir,
+            Some(std::env::current_dir().unwrap().join("rel/prof"))
+        );
+    }
+
+    #[test]
+    fn bad_chrome_flag_values_are_errors() {
+        let e = overrides(&["--remote-allow-origins", "", "status"])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("at least one origin"), "{e}");
+        assert!(overrides(&["--remote-allow-origins", "localhost", "status"]).is_err());
+        assert!(overrides(&["--user-data-dir", "", "status"]).is_err());
+    }
 
     fn parsed(argv: &[&str]) -> Command {
         Cli::try_parse_from(std::iter::once("agent-controller").chain(argv.iter().copied()))

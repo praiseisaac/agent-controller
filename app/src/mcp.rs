@@ -88,7 +88,12 @@ fn target_props() -> Value {
         "app": { "type": "string", "description": "App bundle id or name (mac)." },
         "pid": { "type": "integer", "description": "Bind to a specific process by pid (mac/windows), to pick one instance among several of the same app." },
         "window_size": { "type": "string", "description": "Browser window size on cold start, WIDTHxHEIGHT (e.g. 1360x800); overrides config.toml. Default 1360x800 (~1.7:1). Ignored if the browser is already running." },
-        "headless": { "type": "boolean", "description": "Launch the browser headless (chrome/firefox) on cold start." }
+        "headless": { "type": "boolean", "description": "Launch the browser headless (chrome/firefox) on cold start." },
+        "user_data_dir": { "type": "string", "description": "Chrome profile folder on cold start (absolute path or ~/...). Default: the session's own isolated profile. Must not be a profile a running Chrome holds." },
+        "deny_downloads": { "type": "boolean", "description": "Refuse every download (chrome). Once a session denies downloads it keeps denying them." },
+        "disable_extensions": { "type": "boolean", "description": "Launch Chrome with --disable-extensions (cold start)." },
+        "disable_sync": { "type": "boolean", "description": "Launch Chrome with --disable-sync (cold start)." },
+        "remote_allow_origins": { "type": "string", "description": "Origins allowed to open Chrome's DevTools socket, comma-separated (cold start). Default *." }
     })
 }
 
@@ -216,6 +221,23 @@ fn launch_overrides(args: &Value) -> Result<LaunchConfig> {
     }
     if let Some(h) = args.get("headless").and_then(|v| v.as_bool()) {
         l.headless = Some(h);
+    }
+    if let Some(d) = str_arg(args, "user_data_dir") {
+        let dir = LaunchConfig::expand_home(std::path::Path::new(d));
+        LaunchConfig::check_user_data_dir(&dir)?;
+        l.user_data_dir = Some(dir);
+    }
+    for (key, slot) in [
+        ("deny_downloads", &mut l.deny_downloads),
+        ("disable_extensions", &mut l.disable_extensions),
+        ("disable_sync", &mut l.disable_sync),
+    ] {
+        if let Some(b) = args.get(key).and_then(|v| v.as_bool()) {
+            *slot = Some(b);
+        }
+    }
+    if let Some(s) = str_arg(args, "remote_allow_origins") {
+        l.remote_allow_origins = Some(LaunchConfig::parse_origins(s)?);
     }
     Ok(l)
 }

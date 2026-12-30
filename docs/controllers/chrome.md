@@ -56,6 +56,113 @@ agent-controller --backend chrome --window-size 1600x900 use example.com
 agent-controller --backend chrome --headless --session ci use example.com
 ```
 
+### Hardening options
+
+Five more launch settings let a caller lock the browser down. Each is a
+`config.toml` key (in `[launch]` or `[launch.chrome]`), a global CLI flag, and an
+MCP tool argument. **Every default keeps today's behaviour.** Only Chrome honours
+them; firefox and safari ignore them (see the table below).
+
+| config key | CLI flag | MCP arg | default | what it does |
+|---|---|---|---|---|
+| `user_data_dir = "/path"` | `--user-data-dir DIR` | `user_data_dir` | the session's own isolated profile | the Chrome profile folder (`--user-data-dir`) |
+| `deny_downloads = true` | `--deny-downloads` | `deny_downloads` | `false` (downloads allowed) | refuse every download |
+| `disable_extensions = true` | `--disable-extensions` | `disable_extensions` | `false` | pass `--disable-extensions` |
+| `disable_sync = true` | `--disable-sync` | `disable_sync` | `false` | pass `--disable-sync` |
+| `remote_allow_origins = ["http://localhost:3000"]` | `--remote-allow-origins A,B` | `remote_allow_origins` (`"A,B"`) | `*` | origins allowed to open the DevTools socket (`--remote-allow-origins`) |
+
+```sh
+agent-controller --backend chrome --session research \
+  --deny-downloads --disable-extensions --disable-sync \
+  --remote-allow-origins http://localhost:3000 use example.com
+```
+
+All of them except `deny_downloads` apply on **cold start only**, like the
+window size. A later call on the same `--session` reuses the running Chrome
+as-is, so to change them, quit that Chrome first. Each flag is passed to Chrome
+as its own argv entry; nothing goes through a shell.
+
+**Why tighten them.** Chrome is driven over its DevTools port, which gives full
+control of the browser to whoever can connect.
+
+- **`remote_allow_origins`.** With `*`, any web page the machine opens may try to
+  open a WebSocket to the debugging port from JavaScript. Chrome then refuses
+  only on Host checks. A list of origins makes Chrome reject a WebSocket whose
+  `Origin` is not on it (it answers 403). agent-controller's own client sends no
+  `Origin`, so it keeps working with any list. Accepts `*` or
+  `scheme://host[:port]` entries, comma-separated; an empty value, a path, a
+  query, a user part or spaces are errors.
+- **`deny_downloads`.** A page the agent visits can't drop files on disk:
+  executables, documents or anything else a person might later open.
+- **`disable_extensions`.** Runs no extensions, so nothing third-party in the
+  profile sees or changes the pages the agent drives.
+- **`disable_sync`.** Keeps the automation profile from signing in to or pulling
+  from a Google account, so its history, passwords and the agent's browsing stay
+  apart.
+
+**`user_data_dir`: the profile folder.** By default every session gets an
+isolated profile under the session store, and that stays the default. Set this
+only to reuse a profile on purpose (for example, one kept signed in to a test
+account). Rules:
+
+- It must be an absolute path (a leading `~/` is expanded; on the CLI a relative
+  path is taken from the current directory). It must be a directory or creatable,
+  or the call fails with a clear error.
+- **Never point it at a profile a running Chrome holds.** agent-controller
+  refuses a folder whose `SingletonLock` names a live process: Chrome would hand
+  the launch to that instance and the debugging port would never come up. A
+  stale lock (its process is gone) does not block.
+- **Avoid your everyday Chrome profile.** The agent gets full control of it:
+  cookies, signed-in sessions, saved passwords, history. Use a profile made for
+  automation.
+
+**How `deny_downloads` holds.** CDP's `Browser.setDownloadBehavior` lasts only
+while the connection that set it is open, and agent-controller connects afresh
+on each command, so it cannot be the only layer. Two layers apply:
+
+1. **On cold start**, agent-controller sets Chrome's `download_restrictions`
+   preference to `3` (block all downloads) in `<profile>/Default/Preferences`.
+   This holds for the browser's whole life, between commands too. It records
+   the value it replaced in `<profile>/.agent-controller-download-restrictions`.
+   The next cold start of that profile without `deny_downloads` puts the old
+   value back and removes the marker.
+2. **On every call**, it also sends `Browser.setDownloadBehavior` `deny`. On a
+   resumed session it does so only after confirming that the browser on the port
+   is this session's: the pid in the session profile's `SingletonLock` must be
+   the browser pid CDP reports (`SystemInfo.getProcessInfo`). If that can't be
+   confirmed, it prints a warning and sends nothing.
+
+Once a session has denied downloads it keeps denying them on resume, flag or
+not. Asking for `--deny-downloads` on a resume of a session launched without it
+denies downloads **only while each command runs**; for full coverage, cold-start
+with it.
+
+Because the profile may be a person's real one, the preference write is careful:
+
+- It never edits a profile a live Chrome holds; it refuses the launch instead.
+- It edits the JSON text in place, so every other byte stays as it was, and it
+  replaces the file atomically (temp file + rename).
+- On a caller-chosen profile, a missing or unparsable `Default/Preferences` is
+  an error, not a file made up for it. Start that profile once without
+  `--deny-downloads` so Chrome creates one.
+- When it changes a caller-chosen profile it prints a one-line notice saying so
+  and how the value is restored.
+- It edits the `Default` profile inside the folder. If you pass
+  `--profile-directory` in `args`, that other profile is not covered by the
+  preference, only by the per-call CDP layer.
+
+On Windows there is no `SingletonLock` symlink, so the ownership check can't
+confirm a resumed browser: the CDP layer is skipped with a warning there and the
+preference layer does the work.
+
+| option | chrome | firefox | safari |
+|---|---|---|---|
+| `user_data_dir` | yes | ignored (it always uses its own per-session profile) | ignored |
+| `deny_downloads` | yes | ignored | ignored |
+| `disable_extensions` | yes | ignored | ignored |
+| `disable_sync` | yes | ignored | ignored |
+| `remote_allow_origins` | yes | ignored (it already limits connections with `--remote-allow-hosts localhost,127.0.0.1`) | n/a |
+
 ## Realistic input
 
 `AGENT_CONTROLLER_REALISTIC=1` drives the page the way a person would, for demos

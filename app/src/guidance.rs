@@ -63,7 +63,11 @@ re-render.
 in-band, no OS picker, no focus stealing.
 - Same stale-@ref rule: re-snapshot before acting after the page changes.
 - Windows cold-start at 1360x800 (~1.7:1) unless configured (config.toml, \
-`window_size`/`headless` args); a running browser is not resized.",
+`window_size`/`headless` args); a running browser is not resized.
+- Hardening (cold start, config.toml or args): `user_data_dir` (profile \
+folder; never one a running Chrome holds), `disable_extensions`, \
+`disable_sync`, `remote_allow_origins`. `deny_downloads` refuses downloads on \
+every call and stays on for the session.",
 
         Backend::Safari => "safari — safaridriver (W3C WebDriver). Requires Remote Automation enabled (run `doctor`).
 - No in-band upload verb yet (capabilities.upload = false). For a file <input>, \

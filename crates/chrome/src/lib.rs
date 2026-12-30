@@ -594,11 +594,11 @@ impl BackendFactory for ChromeFactory {
         let running = reqwest::get(format!("http://127.0.0.1:{port}/json/version"))
             .await
             .is_ok();
+        let session_profile = store.paths(&rec.id)?.dir.join("profile");
         let pid = if running {
             None
         } else {
-            let profile_dir = store.paths(&rec.id)?.dir.join("profile");
-            launch::launch(port, profile_dir, &opts.launch).await?
+            launch::launch(port, session_profile.clone(), &opts.launch).await?
         };
         let ws = launch::page_ws(port).await?;
         let cdp = CdpClient::connect(&ws).await?;
@@ -616,11 +616,37 @@ impl BackendFactory for ChromeFactory {
         }
         // Record the launch settings the running browser was started with; a
         // resumed session keeps the ones it launched under.
-        let launched_with = if running {
+        let mut launched_with = if running {
             rec.config.get("launch").cloned().unwrap_or(serde_json::Value::Null)
         } else {
             serde_json::to_value(&opts.launch).unwrap_or(serde_json::Value::Null)
         };
+        // Download denial has two layers. On cold start the profile pref
+        // (`launch::apply_download_restriction`) blocks downloads for the
+        // browser's whole life. CDP's `Browser.setDownloadBehavior` lasts only
+        // while the connection that set it is open, so it is sent on every
+        // call too. Once a session denies downloads it keeps denying them on
+        // resume, whether or not the flag is given again.
+        if deny_downloads(&opts.launch, &launched_with) {
+            // Never send it to whatever answers on the port: on resume, only
+            // to the Chrome holding this session's profile.
+            let profile = expected_profile(running, &launched_with, &opts.launch, &session_profile);
+            if !running || launch::owns_browser(port, &profile).await {
+                set_downloads_denied(&cdp).await?;
+                if let Some(obj) = launched_with.as_object_mut() {
+                    obj.insert("deny_downloads".into(), json!(true));
+                } else {
+                    launched_with = json!({ "deny_downloads": true });
+                }
+            } else {
+                eprintln!(
+                    "warning: not refusing downloads: the Chrome on port {port} could not be \
+                     confirmed as this session's (it does not hold {}). Downloads are NOT denied \
+                     for this call.",
+                    profile.display()
+                );
+            }
+        }
         rec.config = json!({ "port": port, "launch": launched_with });
         let realistic =
             if realistic::enabled(std::env::var(realistic::ENV_REALISTIC).ok().as_deref()) {
@@ -641,6 +667,48 @@ impl BackendFactory for ChromeFactory {
         ctl.ensure_cursor().await;
         Ok(Box::new(ctl))
     }
+}
+
+/// Whether this call must refuse downloads: asked for now (flag / config), or
+/// recorded for the running session (`session.json` → `config.launch`).
+fn deny_downloads(now: &LaunchConfig, recorded: &serde_json::Value) -> bool {
+    now.denies_downloads()
+        || recorded
+            .get("deny_downloads")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+}
+
+/// The profile folder this session's Chrome uses: the one it was launched
+/// with (recorded `user_data_dir`, else the per-session default). With no
+/// record of a launch, what this call would have launched with.
+fn expected_profile(
+    running: bool,
+    recorded: &serde_json::Value,
+    now: &LaunchConfig,
+    session_profile: &std::path::Path,
+) -> PathBuf {
+    let from_record = recorded
+        .get("user_data_dir")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
+    let has_record = recorded.is_object();
+    if running && has_record {
+        return from_record.unwrap_or_else(|| session_profile.to_path_buf());
+    }
+    now.user_data_dir
+        .clone()
+        .unwrap_or_else(|| session_profile.to_path_buf())
+}
+
+/// Refuse every download in this browser (`Browser.setDownloadBehavior`
+/// `deny`). Fails closed: if Chrome rejects it, the call errors rather than
+/// running with downloads allowed.
+async fn set_downloads_denied(cdp: &CdpClient) -> Result<()> {
+    cdp.send("Browser.setDownloadBehavior", json!({ "behavior": "deny" }))
+        .await
+        .map_err(|e| anyhow!("refusing downloads (deny_downloads): {e}"))?;
+    Ok(())
 }
 
 /// Apply the configured window geometry to the page's window over CDP
@@ -669,4 +737,55 @@ async fn set_window_bounds(cdp: &CdpClient, launch: &LaunchConfig) -> Result<()>
     .await
     .map_err(|e| anyhow!("sizing Chrome window: {e}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_denial_is_sticky_for_a_session() {
+        let off = LaunchConfig::default();
+        let on = LaunchConfig {
+            deny_downloads: Some(true),
+            ..Default::default()
+        };
+        // Default: downloads allowed, as before.
+        assert!(!deny_downloads(&off, &serde_json::Value::Null));
+        assert!(!deny_downloads(&off, &json!({ "width": 1360 })));
+        // Asked for on this call (cold start or resume).
+        assert!(deny_downloads(&on, &serde_json::Value::Null));
+        // Recorded at launch: still denied on a resume that omits the flag.
+        assert!(deny_downloads(&off, &json!({ "deny_downloads": true })));
+        assert!(!deny_downloads(&off, &json!({ "deny_downloads": false })));
+    }
+
+    #[test]
+    fn ownership_is_checked_against_the_profile_the_session_launched_with() {
+        let def = std::path::Path::new("/store/chrome-x/profile");
+        let chosen = LaunchConfig {
+            user_data_dir: Some("/p/chosen".into()),
+            ..Default::default()
+        };
+        // Resumed, launched with the default profile: a new --user-data-dir
+        // does not change which browser is ours.
+        assert_eq!(
+            expected_profile(true, &json!({ "width": null }), &chosen, def),
+            PathBuf::from("/store/chrome-x/profile")
+        );
+        // Resumed, launched with a chosen profile.
+        assert_eq!(
+            expected_profile(true, &json!({ "user_data_dir": "/p/old" }), &chosen, def),
+            PathBuf::from("/p/old")
+        );
+        // No launch record: what this call asked for.
+        assert_eq!(
+            expected_profile(true, &serde_json::Value::Null, &chosen, def),
+            PathBuf::from("/p/chosen")
+        );
+        assert_eq!(
+            expected_profile(true, &serde_json::Value::Null, &LaunchConfig::default(), def),
+            def.to_path_buf()
+        );
+    }
 }

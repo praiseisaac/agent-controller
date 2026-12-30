@@ -50,7 +50,30 @@ pub struct LaunchConfig {
     /// (chrome/firefox). Layers concatenate rather than replace.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    /// Chrome profile folder (`--user-data-dir`). Unset → the session's own
+    /// isolated profile under the session store. Must not be a profile a
+    /// running Chrome holds. A leading `~/` is expanded; otherwise absolute.
+    /// Chrome only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_data_dir: Option<PathBuf>,
+    /// Refuse every download (CDP `Browser.setDownloadBehavior` `deny`), set on
+    /// each connection, so it holds on resume too. Chrome only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_downloads: Option<bool>,
+    /// Pass `--disable-extensions`. Chrome only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_extensions: Option<bool>,
+    /// Pass `--disable-sync`. Chrome only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_sync: Option<bool>,
+    /// Origins allowed to open the DevTools WebSocket
+    /// (`--remote-allow-origins`). Unset → `*` (as before). Chrome only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_allow_origins: Option<Vec<String>>,
 }
+
+/// Value Chrome gets for `--remote-allow-origins` when none is configured.
+pub const DEFAULT_REMOTE_ALLOW_ORIGINS: &str = "*";
 
 impl LaunchConfig {
     /// Layer `over` on top of `self`: set fields in `over` win, `args` append.
@@ -64,6 +87,14 @@ impl LaunchConfig {
             y: over.y.or(self.y),
             headless: over.headless.or(self.headless),
             args,
+            user_data_dir: over.user_data_dir.clone().or_else(|| self.user_data_dir.clone()),
+            deny_downloads: over.deny_downloads.or(self.deny_downloads),
+            disable_extensions: over.disable_extensions.or(self.disable_extensions),
+            disable_sync: over.disable_sync.or(self.disable_sync),
+            remote_allow_origins: over
+                .remote_allow_origins
+                .clone()
+                .or_else(|| self.remote_allow_origins.clone()),
         }
     }
 
@@ -90,12 +121,143 @@ impl LaunchConfig {
         self.headless.unwrap_or(false)
     }
 
-    /// Reject geometry a browser can't open (zero-sized windows).
+    pub fn denies_downloads(&self) -> bool {
+        self.deny_downloads.unwrap_or(false)
+    }
+
+    pub fn disables_extensions(&self) -> bool {
+        self.disable_extensions.unwrap_or(false)
+    }
+
+    pub fn disables_sync(&self) -> bool {
+        self.disable_sync.unwrap_or(false)
+    }
+
+    /// The `--remote-allow-origins` value: the configured origins joined with
+    /// `,`, or [`DEFAULT_REMOTE_ALLOW_ORIGINS`].
+    pub fn remote_allow_origins_value(&self) -> String {
+        match &self.remote_allow_origins {
+            Some(list) => list.join(","),
+            None => DEFAULT_REMOTE_ALLOW_ORIGINS.to_string(),
+        }
+    }
+
+    /// Reject settings a browser can't use: zero-sized windows, a profile
+    /// folder that is relative or not a directory, an empty or malformed
+    /// origin list.
     pub fn validate(&self) -> Result<()> {
         if self.width == Some(0) || self.height == Some(0) {
             return Err(anyhow!("launch window size must be non-zero"));
         }
+        if let Some(dir) = &self.user_data_dir {
+            Self::check_user_data_dir(dir)?;
+        }
+        if let Some(list) = &self.remote_allow_origins {
+            if list.is_empty() {
+                return Err(anyhow!(
+                    "remote_allow_origins must list at least one origin (leave it unset for the default \"*\")"
+                ));
+            }
+            for o in list {
+                Self::check_origin(o)?;
+            }
+        }
         Ok(())
+    }
+
+    /// A profile folder must be an absolute path that is a directory or does
+    /// not exist yet (it is created at launch).
+    pub fn check_user_data_dir(dir: &Path) -> Result<()> {
+        if dir.as_os_str().is_empty() {
+            return Err(anyhow!("user_data_dir must not be empty"));
+        }
+        if !dir.is_absolute() {
+            return Err(anyhow!(
+                "user_data_dir {} must be an absolute path (or start with ~/)",
+                dir.display()
+            ));
+        }
+        match std::fs::metadata(dir) {
+            Ok(m) if !m.is_dir() => Err(anyhow!(
+                "user_data_dir {} exists but is not a directory",
+                dir.display()
+            )),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow!("user_data_dir {}: {e}", dir.display())),
+        }
+    }
+
+    /// Expand a leading `~` / `~/` against `$HOME`; other paths are returned
+    /// as-is.
+    pub fn expand_home(dir: &Path) -> PathBuf {
+        let Some(s) = dir.to_str() else { return dir.to_path_buf() };
+        let rest = if s == "~" {
+            ""
+        } else if let Some(r) = s.strip_prefix("~/") {
+            r
+        } else {
+            return dir.to_path_buf();
+        };
+        match std::env::var_os("HOME") {
+            Some(home) if !home.is_empty() => PathBuf::from(home).join(rest),
+            _ => dir.to_path_buf(),
+        }
+    }
+
+    /// One allowed origin: `*`, or `scheme://host[:port]` with no path,
+    /// query, whitespace or comma.
+    fn check_origin(o: &str) -> Result<()> {
+        let bad = |why: &str| {
+            anyhow!(
+                "invalid remote_allow_origins entry {o:?}: {why} (expected * or scheme://host[:port], e.g. http://localhost:3000)"
+            )
+        };
+        if o == "*" {
+            return Ok(());
+        }
+        let Some((scheme, rest)) = o.split_once("://") else {
+            return Err(bad("missing scheme://"));
+        };
+        let scheme_ok = scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if !scheme_ok {
+            return Err(bad("bad scheme"));
+        }
+        if rest.is_empty() {
+            return Err(bad("missing host"));
+        }
+        if rest
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | ',' | '@' | '"' | '\''))
+        {
+            return Err(bad("an origin has no path, query, user or spaces"));
+        }
+        Ok(())
+    }
+
+    /// Parse a comma-separated origin list (`--remote-allow-origins`), e.g.
+    /// `http://localhost:3000,https://example.com`. Whitespace around entries
+    /// is trimmed; an empty value or an empty entry is an error.
+    pub fn parse_origins(s: &str) -> Result<Vec<String>> {
+        if s.trim().is_empty() {
+            return Err(anyhow!(
+                "--remote-allow-origins needs at least one origin, e.g. http://localhost:3000"
+            ));
+        }
+        let list: Vec<String> = s.split(',').map(|p| p.trim().to_string()).collect();
+        if list.iter().any(String::is_empty) {
+            return Err(anyhow!("invalid --remote-allow-origins {s:?}: empty entry"));
+        }
+        for o in &list {
+            Self::check_origin(o)?;
+        }
+        Ok(list)
     }
 
     /// Parse `WxH` / `W,H` / `W×H` (whitespace tolerated) into `(width, height)`.
@@ -170,10 +332,13 @@ impl LaunchConfig {
         overrides: &LaunchConfig,
     ) -> Result<LaunchConfig> {
         let file = ConfigFile::load(home)?;
-        let resolved = file
+        let mut resolved = file
             .launch_for(backend)
             .merge(&Self::from_env()?)
             .merge(overrides);
+        if let Some(dir) = &resolved.user_data_dir {
+            resolved.user_data_dir = Some(Self::expand_home(dir));
+        }
         resolved.validate()?;
         Ok(resolved)
     }
@@ -237,8 +402,8 @@ impl ConfigFile {
 # Browser launch settings apply when a browser is cold-started (chrome, firefox,
 # safari). Precedence: [launch.<backend>] > [launch] > built-in defaults; the
 # {ENV_WINDOW_SIZE} / {ENV_WINDOW_POSITION} / {ENV_HEADLESS}
-# env vars and the --window-size / --window-position / --headless flags override
-# this file.
+# env vars and the --window-size / --window-position / --headless flags (and the
+# chrome flags below) override this file.
 
 [launch]
 # Window size in logical pixels. Default {w}x{h} (a {aspect}:1 landscape window).
@@ -252,6 +417,18 @@ height = {h}
 # headless = false
 # Extra browser command-line arguments (chrome/firefox).
 # args = []
+
+# Chrome-only hardening (firefox/safari ignore these). Defaults keep today's
+# behaviour. They apply on cold start, except deny_downloads (every call).
+# Profile folder (--user-data-dir). Default: the session's own isolated profile.
+# Never a profile a running Chrome holds; avoid your everyday profile.
+# user_data_dir = "~/agent-profiles/research"
+# Refuse every download.
+# deny_downloads = false
+# disable_extensions = false
+# disable_sync = false
+# Origins allowed to open the DevTools socket. Default ["*"].
+# remote_allow_origins = ["http://localhost:3000"]
 
 # Per-backend overrides use the same keys:
 # [launch.chrome]
@@ -388,5 +565,163 @@ headless = true
         assert_eq!(ConfigFile::parse("").unwrap(), ConfigFile::default());
         let dir = std::env::temp_dir().join(format!("ac-config-test-{}", std::process::id()));
         assert_eq!(ConfigFile::load(&dir).unwrap(), ConfigFile::default());
+    }
+    #[test]
+    fn hardening_defaults_keep_todays_behaviour() {
+        let c = LaunchConfig::default();
+        assert_eq!(c.user_data_dir, None);
+        assert!(!c.denies_downloads());
+        assert!(!c.disables_extensions());
+        assert!(!c.disables_sync());
+        assert_eq!(c.remote_allow_origins_value(), "*");
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn toml_parses_hardening_keys_and_layers_them() {
+        let f = ConfigFile::parse(
+            r#"
+[launch]
+deny_downloads = true
+disable_sync = true
+
+[launch.chrome]
+user_data_dir = "/tmp/ac-profile"
+disable_extensions = true
+remote_allow_origins = ["http://localhost:3000", "https://example.com"]
+"#,
+        )
+        .unwrap();
+        let c = f.launch_for(Backend::Chrome);
+        assert_eq!(c.user_data_dir, Some(PathBuf::from("/tmp/ac-profile")));
+        assert!(c.denies_downloads());
+        assert!(c.disables_extensions());
+        assert!(c.disables_sync());
+        assert_eq!(
+            c.remote_allow_origins_value(),
+            "http://localhost:3000,https://example.com"
+        );
+        let ff = f.launch_for(Backend::Firefox);
+        assert_eq!(ff.user_data_dir, None);
+        assert!(ff.denies_downloads());
+        assert!(!ff.disables_extensions());
+        // Typos in the new keys are rejected like the old ones.
+        assert!(ConfigFile::parse("[launch]\ndeny_download = true\n").is_err());
+    }
+
+    #[test]
+    fn merge_overlays_hardening_keys() {
+        let base = LaunchConfig {
+            deny_downloads: Some(true),
+            remote_allow_origins: Some(vec!["https://a.test".into()]),
+            user_data_dir: Some("/a".into()),
+            ..Default::default()
+        };
+        let over = LaunchConfig {
+            deny_downloads: Some(false),
+            disable_sync: Some(true),
+            user_data_dir: Some("/b".into()),
+            ..Default::default()
+        };
+        let m = base.merge(&over);
+        assert_eq!(m.deny_downloads, Some(false));
+        assert_eq!(m.disable_sync, Some(true));
+        assert_eq!(m.disable_extensions, None);
+        assert_eq!(m.user_data_dir, Some(PathBuf::from("/b")));
+        assert_eq!(m.remote_allow_origins, Some(vec!["https://a.test".to_string()]));
+    }
+
+    #[test]
+    fn parses_origin_lists() {
+        assert_eq!(
+            LaunchConfig::parse_origins("http://localhost:3000, https://example.com").unwrap(),
+            vec!["http://localhost:3000", "https://example.com"]
+        );
+        assert_eq!(LaunchConfig::parse_origins("*").unwrap(), vec!["*"]);
+        assert_eq!(
+            LaunchConfig::parse_origins("chrome-extension://abcdef").unwrap(),
+            vec!["chrome-extension://abcdef"]
+        );
+        for bad in [
+            "",
+            "   ",
+            ",",
+            "http://a.test,",
+            "localhost:3000",
+            "http://",
+            "http://a.test/path",
+            "http://a.test?x",
+            "http://a b",
+            "1http://a.test",
+            "http://user@a.test",
+            "http://a.test;rm -rf /",
+        ] {
+            assert!(
+                LaunchConfig::parse_origins(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let e = LaunchConfig::parse_origins("").unwrap_err().to_string();
+        assert!(e.contains("at least one origin"), "{e}");
+    }
+
+    #[test]
+    fn validate_rejects_empty_or_bad_origin_lists_from_config() {
+        let empty = LaunchConfig {
+            remote_allow_origins: Some(vec![]),
+            ..Default::default()
+        };
+        let e = empty.validate().unwrap_err().to_string();
+        assert!(e.contains("at least one origin"), "{e}");
+        let bad = LaunchConfig {
+            remote_allow_origins: Some(vec!["".into()]),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn validate_checks_the_profile_folder() {
+        let tmp = std::env::temp_dir().join(format!("ac-udd-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // An existing directory and a not-yet-created one are both fine.
+        LaunchConfig::check_user_data_dir(&tmp).unwrap();
+        LaunchConfig::check_user_data_dir(&tmp.join("new/profile")).unwrap();
+        // A file is not a profile folder.
+        let file = tmp.join("a-file");
+        std::fs::write(&file, b"x").unwrap();
+        let e = LaunchConfig::check_user_data_dir(&file).unwrap_err().to_string();
+        assert!(e.contains("not a directory"), "{e}");
+        // Relative and empty paths are refused.
+        let e = LaunchConfig::check_user_data_dir(Path::new("rel/profile"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("absolute"), "{e}");
+        assert!(LaunchConfig::check_user_data_dir(Path::new("")).is_err());
+        // And validate() applies the same check.
+        let c = LaunchConfig {
+            user_data_dir: Some(file.clone()),
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn expands_a_leading_tilde() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let got = LaunchConfig::expand_home(Path::new("~/profiles/x"));
+        match home {
+            Some(h) if !h.as_os_str().is_empty() => assert_eq!(got, h.join("profiles/x")),
+            _ => assert_eq!(got, PathBuf::from("~/profiles/x")),
+        }
+        assert_eq!(
+            LaunchConfig::expand_home(Path::new("/abs/~/x")),
+            PathBuf::from("/abs/~/x")
+        );
+        assert_eq!(
+            LaunchConfig::expand_home(Path::new("~other/x")),
+            PathBuf::from("~other/x")
+        );
     }
 }
