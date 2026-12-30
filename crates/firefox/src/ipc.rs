@@ -26,14 +26,36 @@ pub struct Resp {
     pub error: Option<String>,
 }
 
-/// Deterministic loopback address for a firefox instance's daemon (port
-/// 9700..=9799 from the name — distinct from the BiDi debug port).
-pub fn daemon_addr(name: &str) -> String {
-    let mut h: u32 = 2166136261;
-    for b in name.bytes() {
-        h = (h ^ b as u32).wrapping_mul(16777619);
-    }
-    format!("127.0.0.1:{}", 9700 + (h % 100) as u16)
+/// The block a session's first-choice daemon port is hashed into (distinct
+/// from the BiDi debug port's).
+pub const DAEMON_PORT_BASE: u16 = 9700;
+pub const DAEMON_PORT_SPAN: u16 = 100;
+
+/// First-choice daemon port for a session with no recorded daemon address (a
+/// hash of its name, so it can collide with another session's).
+pub fn daemon_port_for(name: &str) -> u16 {
+    agent_controller_core::ports::hashed_port(name, DAEMON_PORT_BASE, DAEMON_PORT_SPAN)
+}
+
+/// The loopback address of a daemon on `port`.
+pub fn daemon_addr_on(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
+
+/// The port in a `127.0.0.1:<port>` daemon address.
+pub fn addr_port(addr: &str) -> Option<u16> {
+    addr.rsplit_once(':')?.1.parse().ok()
+}
+
+/// Who a daemon serves, returned by `ping`: the session name, the profile
+/// folder its Firefox runs on, and that Firefox's BiDi port. The profile path
+/// is unique per session store, so a match proves the daemon is this
+/// session's. Daemons from before this existed answer `ping` with no data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonIdentity {
+    pub session: String,
+    pub profile: String,
+    pub port: u16,
 }
 
 /// Send one request to the daemon and read its response.

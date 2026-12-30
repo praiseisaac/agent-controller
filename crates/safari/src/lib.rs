@@ -19,8 +19,8 @@ mod launch;
 mod webdriver;
 
 use agent_controller_core::{
-    anyhow, Backend, BackendFactory, Capabilities, Controller, Element, Identity, Image, Locator,
-    Options, Rect, Result, ScrollDir, SessionRecord, SessionStore, Snapshot,
+    anyhow, ports, Backend, BackendFactory, Capabilities, Controller, Element, Identity, Image,
+    Locator, Options, Rect, Result, ScrollDir, SessionRecord, SessionStore, Snapshot,
 };
 use async_trait::async_trait;
 use base64::Engine;
@@ -28,12 +28,78 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use webdriver::WdClient;
 
+/// The block a session's first-choice safaridriver port is hashed into.
+const PORT_BASE: u16 = 9500;
+const PORT_SPAN: u16 = 100;
+/// `doctor`'s Remote Automation probe port (inside the block for old hashes;
+/// a session never chooses it).
+const PROBE_PORT: u16 = 9599;
+
+/// First-choice safaridriver port for a session with no recorded port (a hash
+/// of its name, so it can collide with another session's: see [`plan_driver`]).
 fn port_for(name: &str) -> u16 {
-    let mut h: u32 = 2166136261;
-    for b in name.bytes() {
-        h = (h ^ b as u32).wrapping_mul(16777619);
+    ports::hashed_port(name, PORT_BASE, PORT_SPAN)
+}
+
+/// How `open` reaches Safari for this session.
+#[derive(Debug, PartialEq)]
+enum DriverPlan {
+    /// This session's WebDriver session is alive on this port: reuse it.
+    Resume(u16),
+    /// This session's own safaridriver serves this port: open a new
+    /// WebDriver session on it.
+    Reuse(u16),
+    /// Start this session's own safaridriver on this port.
+    Start(u16),
+}
+
+/// Whether the safaridriver on the session's port is the one it spawned: the
+/// port came from its record, the recorded pid is a running safaridriver, and
+/// the port is in use.
+fn owns_driver(
+    rec: &SessionRecord,
+    port_recorded: bool,
+    is_safaridriver: impl Fn(u32) -> bool,
+    port_busy: bool,
+) -> bool {
+    port_recorded && port_busy && rec.runtime.pids.first().is_some_and(|p| is_safaridriver(*p))
+}
+
+/// Record a just-started safaridriver (port and pid) before anything else
+/// can fail. Keeps the rest of the config except the WebDriver session id,
+/// which belonged to the previous driver.
+fn record_driver(rec: &mut SessionRecord, port: u16, pid: Option<u32>) {
+    let launch = rec.config.get("launch").cloned().unwrap_or(Value::Null);
+    rec.config = json!({ "port": port, "launch": launch });
+    if let Some(p) = pid {
+        rec.runtime.pids = vec![p];
     }
-    9500 + (h % 100) as u16
+}
+
+/// Decide where this session's safaridriver is. `preferred` is the recorded
+/// port (else the hash). Ownership is proven by the stored WebDriver session
+/// id being alive there (`session_alive`; only this session knows that id),
+/// or by the safaridriver there being the one this session spawned on its
+/// recorded port (`own_driver`). Anything else on the port is another
+/// session's or program's: start a driver on a free port instead. `choose`
+/// picks a free port, never one in its argument.
+fn plan_driver(
+    preferred: u16,
+    session_alive: bool,
+    own_driver: bool,
+    port_free: bool,
+    choose: impl FnOnce(&[u16]) -> Option<u16>,
+) -> Option<DriverPlan> {
+    if session_alive {
+        return Some(DriverPlan::Resume(preferred));
+    }
+    if own_driver {
+        return Some(DriverPlan::Reuse(preferred));
+    }
+    if port_free {
+        return Some(DriverPlan::Start(preferred));
+    }
+    choose(&[preferred]).map(DriverPlan::Start)
 }
 
 fn js_str(s: &str) -> String {
@@ -254,8 +320,8 @@ impl Controller for SafariController {
 /// throwaway WebDriver session (briefly opens + closes a Safari window). Returns
 /// `(safaridriver_present, remote_automation_enabled)`.
 pub async fn remote_automation_status() -> (bool, bool) {
-    let port = 9599; // dedicated probe port
-    if launch::ensure(port).await.is_err() {
+    let port = PROBE_PORT;
+    if launch::ensure_probe(port).await.is_err() {
         return (false, false);
     }
     match WdClient::new_session(&format!("http://127.0.0.1:{port}")).await {
@@ -293,23 +359,64 @@ impl BackendFactory for SafariFactory {
     async fn open(
         &self,
         rec: &mut SessionRecord,
-        _store: &SessionStore,
+        store: &SessionStore,
         opts: &Options,
     ) -> Result<Box<dyn Controller>> {
         let name = rec.target.clone();
-        let port = port_for(&name);
-        let base = format!("http://127.0.0.1:{port}");
-        let pid = launch::ensure(port).await?;
+        // The port this session last used (its record), else its hash.
+        let recorded = ports::recorded_port(&rec.config, "port");
+        let preferred = recorded.unwrap_or_else(|| port_for(&name));
+        let preferred_base = format!("http://127.0.0.1:{preferred}");
 
-        // Reuse a stored, still-alive WebDriver session; else create one.
+        // A stored, still-alive WebDriver session: only this session knows
+        // its id, so a driver that knows it is ours.
         let stored = rec.config.get("session_id").and_then(|v| v.as_str()).map(str::to_string);
         let existing = match stored {
             Some(sid) => {
-                let candidate = WdClient::attach(&base, &sid);
+                let candidate = WdClient::attach(&preferred_base, &sid);
                 candidate.alive().await.then_some(candidate)
             }
             None => None,
         };
+        // The safaridriver this session spawned, still running on the port it
+        // recorded.
+        let own_driver = owns_driver(
+            rec,
+            recorded.is_some(),
+            launch::is_safaridriver,
+            !ports::port_free(preferred),
+        );
+        let plan = plan_driver(
+            preferred,
+            existing.is_some(),
+            own_driver,
+            // A name that hashes to doctor's probe port moves off it.
+            ports::port_free(preferred) && (recorded.is_some() || preferred != PROBE_PORT),
+            |avoid| {
+                let avoid: Vec<u16> = avoid.iter().copied().chain([PROBE_PORT]).collect();
+                ports::choose_free_port(preferred, PORT_BASE, PORT_SPAN, &avoid)
+            },
+        )
+        .ok_or_else(|| anyhow!("safari/{name}: no free port for safaridriver"))?;
+        let (port, pid) = match plan {
+            DriverPlan::Resume(p) | DriverPlan::Reuse(p) => (p, None),
+            DriverPlan::Start(p) => {
+                if p != preferred {
+                    rec.notices.push(format!(
+                        "note: port {preferred} is taken by another program or session; \
+                         safari/{name} uses port {p} (recorded in its session)."
+                    ));
+                }
+                let pid = launch::start(p).await?;
+                // Save the driver now: if creating the WebDriver session fails
+                // (Remote Automation off, window sizing), the next call finds
+                // and reuses this driver instead of starting another.
+                record_driver(rec, p, pid);
+                store.save(rec)?;
+                (p, pid)
+            }
+        };
+        let base = format!("http://127.0.0.1:{port}");
         let created = existing.is_none();
         let wd = match existing {
             Some(wd) => wd,
@@ -343,5 +450,85 @@ impl BackendFactory for SafariFactory {
             "launch": launched_with,
         });
         Ok(Box::new(SafariController { wd, target: name }))
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    fn chooser(taken: &'static [u16]) -> impl FnOnce(&[u16]) -> Option<u16> {
+        move |avoid| {
+            ports::choose_port(9528, PORT_BASE, PORT_SPAN, avoid, |p| !taken.contains(&p), || None)
+        }
+    }
+
+    #[test]
+    fn live_session_on_the_recorded_port_resumes() {
+        assert_eq!(
+            plan_driver(9571, true, false, false, chooser(&[9571])),
+            Some(DriverPlan::Resume(9571))
+        );
+    }
+
+    #[test]
+    fn own_driver_is_reused_for_a_new_window() {
+        assert_eq!(
+            plan_driver(9571, false, true, false, chooser(&[9571])),
+            Some(DriverPlan::Reuse(9571))
+        );
+    }
+
+    #[test]
+    fn another_sessions_driver_on_the_hashed_port_is_left_alone() {
+        // Port taken, not ours: start our own driver elsewhere.
+        assert_eq!(
+            plan_driver(9528, false, false, false, chooser(&[9528])),
+            Some(DriverPlan::Start(9529))
+        );
+    }
+
+    #[test]
+    fn free_hashed_port_is_used_first() {
+        assert_eq!(
+            plan_driver(9528, false, false, true, chooser(&[])),
+            Some(DriverPlan::Start(9528))
+        );
+    }
+
+    #[test]
+    fn a_failed_session_creation_reuses_the_driver_it_started() {
+        // Start moved to 9529, then new_session failed (Remote Automation
+        // off) before open returned. The driver was recorded on start, so
+        // the retry recognises it and reuses it: no second driver.
+        let mut rec = SessionRecord::new("safari/x", Backend::Safari, "x");
+        rec.config = json!({ "port": 9528, "session_id": "old", "launch": {} });
+        record_driver(&mut rec, 9529, Some(777));
+        let recorded = ports::recorded_port(&rec.config, "port");
+        assert_eq!(recorded, Some(9529));
+        assert!(rec.config.get("session_id").is_none());
+        let own = owns_driver(&rec, recorded.is_some(), |p| p == 777, true);
+        assert!(own);
+        assert_eq!(
+            plan_driver(9529, false, own, false, chooser(&[9528, 9529])),
+            Some(DriverPlan::Reuse(9529))
+        );
+    }
+
+    #[test]
+    fn a_driver_is_ours_only_by_its_recorded_pid() {
+        let mut rec = SessionRecord::new("safari/x", Backend::Safari, "x");
+        rec.runtime.pids = vec![777];
+        // Another session's driver (pid differs), a hashed port, a free port.
+        assert!(!owns_driver(&rec, true, |p| p == 888, true));
+        assert!(!owns_driver(&rec, false, |p| p == 777, true));
+        assert!(!owns_driver(&rec, true, |p| p == 777, false));
+    }
+
+    #[test]
+    fn old_record_without_a_port_uses_the_hash() {
+        let old = json!({ "session_id": "abc" });
+        assert_eq!(ports::recorded_port(&old, "port"), None);
+        assert_eq!(ports::preferred_port(&old, "port", port_for("work")), port_for("work"));
     }
 }

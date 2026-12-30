@@ -36,10 +36,38 @@ don't keep the launching CLI's pipe/process-group alive.
 
 ## Session / persistence model
 
-`--session <name>` → isolated profile + deterministic debug port. A new invocation
-reuses a running Chrome on that port (checked via `GET /json/version`) or launches
-one. `@ref`s are the page's `data-abf-ref` attributes. `runtime.endpoint` is the
-page WebSocket URL.
+`--session <name>` → isolated profile + a debug port. `@ref`s are the page's
+`data-abf-ref` attributes. `runtime.endpoint` is the page WebSocket URL.
+
+**Which port, and whose browser.** The session looks for its Chrome on the port
+in its record (`config.port`), else on a hash of its name in 9400–9499. Two
+names can hash to the same port, so a Chrome answering there is attached to
+only if it is **this session's**: the pid in the session profile's
+`SingletonLock` must equal the browser pid CDP reports
+(`SystemInfo.getProcessInfo`). When no live Chrome holds the session's profile,
+the browser on the port can't be ours and is not contacted at all.
+
+- Port free → launch there.
+- Port taken by another browser or program, this session's Chrome not running →
+  launch on the next free port (`note:` on stderr) and record it in
+  `config.port`; later calls go straight there.
+- Port taken by another browser while this session's own Chrome still holds its
+  profile → refused with an error (a second launch on that profile would just
+  hand off to the running Chrome). Quit this session's Chrome and retry.
+- Profile held but nothing answers yet (another call for this session is
+  launching it) → waits up to 5 seconds for it to come up, then resumes it, or
+  refuses if it never answers.
+- After a cold start, the browser answering is checked again. If it is not the
+  Chrome just started (a program grabbed the port in between), that new Chrome
+  is stopped and the call errors; nothing is attached.
+- The port and pid are saved to the session as soon as Chrome is up, so a
+  later error leaves a browser the next call resumes, not one it refuses.
+
+Records from older builds already hold `config.port` (the hash), so they get
+the same ownership check; a record with none uses the hash. Where Chrome keeps
+no `SingletonLock` (Windows), ownership is the browser pid CDP reports being
+one this session launched (`runtime.pids`); a recorded port alone is not
+trusted.
 
 ## Launch settings
 

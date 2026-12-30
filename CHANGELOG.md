@@ -9,6 +9,27 @@ The running binary reports its version with `agent-controller --version`
 
 ## [Unreleased]
 
+### Fixed
+- **A session no longer drives another session's browser through a shared port.**
+  A session's port was a hash of its name into 100 ports, and whatever answered
+  there was treated as its browser, so two names that hashed alike shared one
+  (a logged-in one included). Now the hash is only a first choice: what answers
+  is used only when proven this session's (Chrome: the profile's
+  `SingletonLock` pid is the browser's pid; Firefox: the daemon's `ping` names
+  this session and profile; Safari: the stored WebDriver session is alive there
+  or the driver is the one it spawned; ios-sim: the companion's `describe`
+  reports this UDID). Otherwise a cold start takes a free port, prints a
+  `note:`, and records it in `session.json` (`config.port` /
+  `config.grpc_port` / `config.daemon`); later calls use the recorded port.
+  Chrome refuses when its own browser is still alive but another answers on its
+  port. On Windows, where Chrome keeps no `SingletonLock`, ownership rests on
+  the browser pid being one the session launched. A server started by a call
+  that then fails is saved to the session (Chrome, Safari) or stopped
+  (Firefox), not left behind. Records from older builds hold the hashed port
+  and get the same check. A Firefox daemon
+  started by an older build can't say whose it is and is refused: quit that
+  Firefox once.
+
 ### Changed
 - **Chrome: the realistic cursor runs in an isolated world.** Its script and
   state are no longer in the page's main world (`window.__acCursor`,

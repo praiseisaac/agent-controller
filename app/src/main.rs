@@ -182,6 +182,9 @@ enum Command {
         profile: PathBuf,
         #[arg(long)]
         addr: String,
+        /// The BiDi port the spawning CLI chose for this session (absent: the hash).
+        #[arg(long)]
+        port: Option<u16>,
         /// Resolved launch config as JSON (from the spawning CLI).
         #[arg(long)]
         launch: Option<String>,
@@ -293,6 +296,7 @@ async fn run() -> Result<()> {
             session,
             profile,
             addr,
+            port,
             launch,
         } => {
             let launch: LaunchConfig = match launch {
@@ -303,6 +307,7 @@ async fn run() -> Result<()> {
                 session.clone(),
                 profile.clone(),
                 addr.clone(),
+                *port,
                 launch,
             )
             .await;

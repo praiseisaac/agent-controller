@@ -120,6 +120,7 @@ pub async fn launch(port: u16, launch: &LaunchConfig, profile_dir: PathBuf) -> R
 
     // Wait for the remote agent to accept connections, or for Firefox to die.
     let ready = timeout(Duration::from_secs(30), async {
+        // (On failure the child is killed below, not left on the profile.)
         loop {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 return Ok::<(), anyhow::Error>(());
@@ -131,8 +132,12 @@ pub async fn launch(port: u16, launch: &LaunchConfig, profile_dir: PathBuf) -> R
         }
     })
     .await
-    .context("timed out waiting for the Firefox remote agent")??;
-    let _ = ready;
+    .context("timed out waiting for the Firefox remote agent")
+    .and_then(|r| r);
+    if let Err(e) = ready {
+        let _ = child.start_kill();
+        return Err(e);
+    }
 
     Ok(LaunchedFirefox {
         child,

@@ -46,8 +46,14 @@ the current CoreSimulator + AccessibilityPlatformTranslation frameworks fine).
 ## Session / persistence model
 
 The session id is the UDID (`--udid`, else the single booted sim). A persistent
-`idb_companion` runs on a deterministic per-udid port; each invocation reconnects
-its gRPC channel. `refs.json` (snapshot `@ref`s) and `screenshots/` live in the
+`idb_companion` runs on a per-udid port; each invocation reconnects its gRPC
+channel. The port comes from the record (`config.grpc_port`), else a hash of the
+UDID in 11000–11999. Two UDIDs can hash to the same port, which would drive the
+wrong simulator, so a companion there is used only if its `describe` reports
+this UDID; otherwise one for this simulator starts on a free port and is
+recorded. (The stateless `IosSimController::connect` path has no record, so
+after a collision it starts a fresh companion per call rather than reuse the
+other simulator's.) `refs.json` (snapshot `@ref`s) and `screenshots/` live in the
 session dir.
 
 ## Capabilities

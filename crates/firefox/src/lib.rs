@@ -25,56 +25,62 @@ pub mod ipc;
 mod launch;
 
 use agent_controller_core::{
-    anyhow, Backend, BackendFactory, Capabilities, Controller, Element, Identity, Image,
+    anyhow, ports, Backend, BackendFactory, Capabilities, Controller, Element, Identity, Image,
     LaunchConfig, Locator, Options, Rect, Result, ScrollDir, SessionRecord, SessionStore, Snapshot,
 };
 use async_trait::async_trait;
 use base64::Engine;
-use ipc::{daemon_addr, Req};
+use ipc::{DaemonIdentity, Req};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-/// Deterministic debug port (9300..=9399) from the instance name.
-fn port_for(name: &str) -> u16 {
-    let mut h: u32 = 2166136261;
-    for b in name.bytes() {
-        h = (h ^ b as u32).wrapping_mul(16777619);
-    }
-    9300 + (h % 100) as u16
+/// The block a session's first-choice BiDi debug port is hashed into.
+const PORT_BASE: u16 = 9300;
+const PORT_SPAN: u16 = 100;
+
+/// First-choice debug port for a session with no recorded port (a hash of the
+/// instance name, so it can collide with another session's).
+pub fn port_for(name: &str) -> u16 {
+    ports::hashed_port(name, PORT_BASE, PORT_SPAN)
 }
 
-/// Ensure a Firefox is serving BiDi for `name`; returns the ws base url and, if
-/// launched this call, its pid. Used by the daemon (which then owns the ws).
+/// Launch this session's Firefox serving BiDi on `port`; returns the ws base
+/// url and its pid. Used by the daemon (which then owns the ws). Never attaches
+/// to a browser already on `port`: nothing proves it is this session's (the
+/// CLI chose a free port, so something there now took it in between).
 pub(crate) async fn ensure(
-    name: &str,
+    port: u16,
     profile_dir: PathBuf,
     launch: &LaunchConfig,
-) -> Result<(String, Option<u32>)> {
-    let port = port_for(name);
+) -> Result<(String, tokio::process::Child)> {
     let ws = format!("ws://127.0.0.1:{port}");
     if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-        return Ok((ws, None));
+        return Err(anyhow!(
+            "port {port} is already in use by another program; not attaching to it"
+        ));
     }
     let launched = launch::launch(port, launch, profile_dir)
         .await
         .map_err(|e| anyhow!("launching Firefox: {e}"))?;
-    let pid = launched.child.id();
-    drop(launched); // kill_on_drop is false → Firefox persists
-    Ok((ws, pid))
+    // kill_on_drop is false → Firefox persists once the daemon lets go of it.
+    Ok((ws, launched.child))
 }
 
 /// Daemon entry point, invoked by the binary's hidden `__firefox-daemon` command.
 /// `launch` is the resolved launch config the CLI computed (the daemon does not
 /// re-read the config file, so CLI overrides reach the browser).
+/// `port` is the BiDi port the CLI chose (`None`, from an older CLI: the hash).
 pub async fn run_daemon(
     name: String,
     profile_dir: PathBuf,
     addr: String,
+    port: Option<u16>,
     launch: LaunchConfig,
 ) -> Result<()> {
-    daemon::run(name, profile_dir, addr, launch).await
+    let port = port.unwrap_or_else(|| port_for(&name));
+    daemon::run(name, profile_dir, addr, port, launch).await
 }
 
 fn js_str(s: &str) -> String {
@@ -265,22 +271,119 @@ impl Controller for FirefoxController {
     }
 }
 
-/// Ensure the firefox daemon for `name` is running and reachable. Returns
-/// whether this call spawned it (and so launched the browser with `launch`).
+/// The profile path a daemon identifies itself by: created if missing, then
+/// made absolute and canonical (symlinks and `..` resolved), so two stores
+/// never share one.
+fn identity_path(profile: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(profile)
+        .map_err(|e| anyhow!("creating profile dir {}: {e}", profile.display()))?;
+    let abs = std::path::absolute(profile)?;
+    Ok(abs.canonicalize().unwrap_or(abs))
+}
+
+/// What answered `ping` at a session's daemon address.
+#[derive(Debug, PartialEq)]
+enum DaemonFound {
+    /// Nothing that speaks the daemon protocol.
+    Nothing,
+    /// This session's daemon (same session name and profile folder).
+    Ours(DaemonIdentity),
+    /// Another session's daemon: never drive it.
+    Other(DaemonIdentity),
+    /// A daemon from before daemons said whose they are: unprovable.
+    Unidentified,
+}
+
+/// Classify a `ping` reply against this session's name and profile.
+fn classify(reply: Option<&ipc::Resp>, name: &str, profile_dir: &Path) -> DaemonFound {
+    let Some(resp) = reply.filter(|r| r.ok) else {
+        return DaemonFound::Nothing;
+    };
+    let Some(data) = resp.data.as_ref() else {
+        return DaemonFound::Unidentified;
+    };
+    match serde_json::from_value::<DaemonIdentity>(data.clone()) {
+        Ok(id) if id.session == name && Path::new(&id.profile) == profile_dir => {
+            DaemonFound::Ours(id)
+        }
+        Ok(id) => DaemonFound::Other(id),
+        Err(_) => DaemonFound::Unidentified,
+    }
+}
+
+/// A running (or just spawned) daemon for this session.
+struct DaemonAt {
+    addr: String,
+    /// The BiDi port its Firefox uses.
+    port: u16,
+    /// Whether this call spawned it (and so launched the browser with `launch`).
+    spawned: bool,
+}
+
+/// Ensure this session's firefox daemon is running and reachable, on its
+/// recorded address (else the hashed one). A daemon there that is not this
+/// session's is never used: a fresh daemon and Firefox start on free ports.
 async fn ensure_daemon(
     name: &str,
     profile_dir: &Path,
-    addr: &str,
+    config: &serde_json::Value,
     launch: &LaunchConfig,
-) -> Result<bool> {
+    notices: &mut Vec<String>,
+) -> Result<DaemonAt> {
     let ping = Req {
         op: "ping".into(),
         args: vec![],
         n: 0,
     };
-    if ipc::request(addr, &ping).await.is_ok() {
-        return Ok(false);
+    let recorded_addr = config.get("daemon").and_then(|v| v.as_str());
+    let want_daemon = recorded_addr
+        .and_then(ipc::addr_port)
+        .unwrap_or_else(|| ipc::daemon_port_for(name));
+    let addr = ipc::daemon_addr_on(want_daemon);
+    let reply = ipc::request(&addr, &ping).await.ok();
+    let mut avoid_daemon = vec![];
+    match classify(reply.as_ref(), name, profile_dir) {
+        DaemonFound::Ours(id) => {
+            return Ok(DaemonAt {
+                addr,
+                port: id.port,
+                spawned: false,
+            })
+        }
+        DaemonFound::Unidentified => {
+            return Err(anyhow!(
+                "firefox/{name}: the firefox daemon at {addr} is from an older agent-controller \
+                 and can't say which session it serves, so it is not used. Quit the Firefox it \
+                 drives (the daemon exits with it), then retry."
+            ))
+        }
+        DaemonFound::Other(other) => {
+            notices.push(format!(
+                "note: {addr} is firefox/{}'s daemon, not firefox/{name}'s; starting \
+                 firefox/{name} on its own ports.",
+                other.session
+            ));
+            avoid_daemon.push(want_daemon);
+        }
+        DaemonFound::Nothing => {}
     }
+    let daemon_port = ports::choose_free_port(
+        want_daemon,
+        ipc::DAEMON_PORT_BASE,
+        ipc::DAEMON_PORT_SPAN,
+        &avoid_daemon,
+    )
+    .ok_or_else(|| anyhow!("firefox/{name}: no free port for the firefox daemon"))?;
+    let want_port = ports::preferred_port(config, "port", port_for(name));
+    let port = ports::choose_free_port(want_port, PORT_BASE, PORT_SPAN, &[daemon_port])
+        .ok_or_else(|| anyhow!("firefox/{name}: no free port for Firefox"))?;
+    if port != want_port {
+        notices.push(format!(
+            "note: port {want_port} is taken by another browser or program; firefox/{name} uses \
+             port {port} (recorded in its session)."
+        ));
+    }
+    let addr = ipc::daemon_addr_on(daemon_port);
     let launch_json = serde_json::to_string(launch)?;
     // Spawn ourselves in daemon mode, detached.
     let exe = std::env::current_exe()?;
@@ -298,7 +401,9 @@ async fn ensure_daemon(
             "--profile",
             &profile_dir.to_string_lossy(),
             "--addr",
-            addr,
+            &addr,
+            "--port",
+            &port.to_string(),
             "--launch",
             &launch_json,
         ])
@@ -309,8 +414,22 @@ async fn ensure_daemon(
         .map_err(|e| anyhow!("spawning firefox daemon: {e}"))?;
     for _ in 0..120 {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if ipc::request(addr, &ping).await.is_ok() {
-            return Ok(true);
+        let reply = ipc::request(&addr, &ping).await.ok();
+        match classify(reply.as_ref(), name, profile_dir) {
+            DaemonFound::Ours(id) => {
+                return Ok(DaemonAt {
+                    addr,
+                    port: id.port,
+                    spawned: true,
+                })
+            }
+            DaemonFound::Nothing => {}
+            _ => {
+                return Err(anyhow!(
+                    "firefox/{name}: something other than this session's daemon took {addr}; \
+                     not using it. Retry."
+                ))
+            }
         }
     }
     Err(anyhow!(
@@ -343,9 +462,15 @@ impl BackendFactory for FirefoxFactory {
         opts: &Options,
     ) -> Result<Box<dyn Controller>> {
         let name = rec.target.clone();
-        let profile_dir = store.paths(&rec.id)?.dir.join("profile");
-        let addr = daemon_addr(&name);
-        let spawned = ensure_daemon(&name, &profile_dir, &addr, &opts.launch).await?;
+        // Absolute and canonical: the daemon's identity compares this path,
+        // and a relative store (`AGENT_CONTROLLER_HOME=.ac`) would give two
+        // projects the same string.
+        let profile_dir = identity_path(&store.paths(&rec.id)?.dir.join("profile"))?;
+        let DaemonAt {
+            addr,
+            port,
+            spawned,
+        } = ensure_daemon(&name, &profile_dir, &rec.config, &opts.launch, &mut rec.notices).await?;
         rec.runtime.endpoint = Some(addr.clone());
         rec.runtime.alive = true;
         // Record the launch settings the running browser was started with; a
@@ -356,7 +481,7 @@ impl BackendFactory for FirefoxFactory {
             rec.config.get("launch").cloned().unwrap_or(serde_json::Value::Null)
         };
         rec.config = serde_json::json!({
-            "port": port_for(&name),
+            "port": port,
             "daemon": addr,
             "launch": launched_with,
         });
@@ -364,5 +489,99 @@ impl BackendFactory for FirefoxFactory {
             addr,
             target: name,
         }))
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+    use ipc::Resp;
+    use serde_json::json;
+
+    fn reply(data: Option<serde_json::Value>) -> Resp {
+        Resp {
+            ok: true,
+            data,
+            error: None,
+        }
+    }
+
+    fn id(session: &str, profile: &str, port: u16) -> serde_json::Value {
+        json!({ "session": session, "profile": profile, "port": port })
+    }
+
+    #[test]
+    fn our_daemon_is_recognised_with_its_port() {
+        let profile = Path::new("/store/sessions/firefox/work/profile");
+        let r = reply(Some(id("work", "/store/sessions/firefox/work/profile", 9342)));
+        assert_eq!(
+            classify(Some(&r), "work", profile),
+            DaemonFound::Ours(DaemonIdentity {
+                session: "work".into(),
+                profile: profile.to_string_lossy().into(),
+                port: 9342,
+            })
+        );
+    }
+
+    #[test]
+    fn another_sessions_daemon_on_our_hashed_port_is_not_ours() {
+        let profile = Path::new("/store/sessions/firefox/work/profile");
+        // A colliding session name.
+        let r = reply(Some(id("other", "/store/sessions/firefox/other/profile", 9342)));
+        assert!(matches!(classify(Some(&r), "work", profile), DaemonFound::Other(_)));
+        // Same name, another session store (another AGENT_CONTROLLER_HOME).
+        let r = reply(Some(id("work", "/elsewhere/sessions/firefox/work/profile", 9342)));
+        assert!(matches!(classify(Some(&r), "work", profile), DaemonFound::Other(_)));
+    }
+
+    #[test]
+    fn an_old_daemon_without_identity_is_unprovable() {
+        let profile = Path::new("/p");
+        assert_eq!(classify(Some(&reply(None)), "work", profile), DaemonFound::Unidentified);
+        assert_eq!(
+            classify(Some(&reply(Some(json!("pong")))), "work", profile),
+            DaemonFound::Unidentified
+        );
+    }
+
+    #[test]
+    fn no_reply_or_an_error_reply_is_nothing() {
+        let profile = Path::new("/p");
+        assert_eq!(classify(None, "work", profile), DaemonFound::Nothing);
+        let err = Resp {
+            ok: false,
+            data: None,
+            error: Some("x".into()),
+        };
+        assert_eq!(classify(Some(&err), "work", profile), DaemonFound::Nothing);
+    }
+
+    #[test]
+    fn relative_stores_in_two_projects_get_different_identities() {
+        let root = std::env::temp_dir().join(format!("ac-relstore-{}", std::process::id()));
+        let (a, b) = (root.join("proj-a"), root.join("proj-b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let rel = Path::new(".ac/sessions/firefox/default/profile");
+        let pa = identity_path(&a.join(rel)).unwrap();
+        let pb = identity_path(&b.join(rel)).unwrap();
+        // Relative input becomes absolute.
+        let cwd_rel = identity_path(Path::new("target/ac-relstore-test/profile")).unwrap();
+        let _ = std::fs::remove_dir_all("target/ac-relstore-test");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(pa.is_absolute() && pb.is_absolute() && cwd_rel.is_absolute());
+        assert_ne!(pa, pb);
+        // Project B's daemon is not ours from project A.
+        let r = reply(Some(id("default", &pb.to_string_lossy(), 9342)));
+        assert!(matches!(classify(Some(&r), "default", &pa), DaemonFound::Other(_)));
+    }
+
+    #[test]
+    fn daemon_addresses_round_trip_and_hash_as_before() {
+        assert_eq!(ipc::addr_port(&ipc::daemon_addr_on(9733)), Some(9733));
+        let p = ipc::daemon_port_for("work");
+        assert!((9700..9800).contains(&p));
+        assert!((9300..9400).contains(&port_for("work")));
     }
 }
