@@ -136,10 +136,10 @@ environment variables. Defaults and why one would set each:
 
 | key | default | set it to |
 |---|---|---|
-| `user_data_dir` | the session's own isolated profile | reuse a profile made for automation. Never one a running Chrome holds (refused); avoid your everyday profile, since the agent gets its cookies and saved logins |
-| `deny_downloads` | `false` | stop pages from putting files on disk. Holds between commands (a profile preference set on cold start) and is re-sent over CDP on each call |
+| `user_data_dir` | the session's own isolated profile | reuse a profile made for automation. Never one a running Chrome holds (refused); Chrome's own default data folder is refused too; avoid your everyday profile, since the agent gets its cookies and saved logins |
+| `deny_downloads` | `false` | stop pages from putting files on disk. Holds between commands (a profile preference set on cold start) and is re-sent over CDP on each call; a resumed call that asks for it fails if the browser can't be confirmed as the session's |
 | `disable_extensions` | `false` | keep third-party extensions in the profile away from the pages the agent drives |
-| `disable_sync` | `false` | keep the automation profile from syncing with a Google account |
+| `disable_sync` | `false` | turn off Chrome Sync, so the profile doesn't sync with a Google account (it does not prevent signing in to Google) |
 | `remote_allow_origins` | `*` | limit which web origins may open the DevTools socket; `*` lets any page try |
 
 A bad value is an error, not ignored: a relative or non-directory

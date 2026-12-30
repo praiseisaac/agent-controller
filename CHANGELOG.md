@@ -27,8 +27,10 @@ The running binary reports its version with `agent-controller --version`
   per-session profile, downloads allowed, extensions and sync on, origins `*`.
   Download denial holds between commands (a profile preference set on cold
   start, restored on a later cold start without it) and is re-sent over CDP on
-  each call, but only to a browser confirmed as the session's own. Firefox and
-  Safari ignore these settings.
+  each call, but only to a browser confirmed as the session's own; a call that
+  asks for it fails if that can't be confirmed. Chrome's own default data
+  folder is refused as `user_data_dir`. Firefox and Safari ignore these
+  settings.
 - **Chrome: realistic input (`AGENT_CONTROLLER_REALISTIC=1`).** Clicks glide a
   pointer along a curved, eased path (long moves overshoot and settle) and wait
   a short beat before pressing with real mouse events; typing comes one key at a

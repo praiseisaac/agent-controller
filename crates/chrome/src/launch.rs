@@ -92,37 +92,141 @@ pub fn chrome_args(port: u16, profile_dir: &Path, launch: &LaunchConfig) -> Vec<
 /// Chrome would hand the launch to that instance and exit, and the CDP port
 /// would never come up.
 pub fn prepare_profile_dir(dir: &Path, chosen: bool) -> Result<()> {
+    prepare_profile_dir_with(dir, chosen, lock_holder)
+}
+
+fn prepare_profile_dir_with(
+    dir: &Path,
+    chosen: bool,
+    holder: impl Fn(u32) -> LockHolder,
+) -> Result<()> {
     if !chosen {
         std::fs::create_dir_all(dir).ok();
         return Ok(());
     }
     LaunchConfig::check_user_data_dir(dir)?;
+    if let Some(default) = default_chrome_data_dir(dir) {
+        return Err(anyhow!(
+            "{} is (inside) Chrome's own default data folder {}; agent-controller won't \
+             launch it: Chrome ignores the debugging port there, and it is a person's \
+             everyday profile. Use a separate folder for automation.",
+            dir.display(),
+            default.display()
+        ));
+    }
     std::fs::create_dir_all(dir).map_err(|e| {
         anyhow!(
             "cannot create Chrome profile folder {} (user_data_dir): {e}",
             dir.display()
         )
     })?;
-    if let Some(pid) = profile_held(dir) {
-        let who = if pid == 0 { String::new() } else { format!(" (pid {pid})") };
-        return Err(anyhow!(
-            "Chrome profile folder {} (user_data_dir) is in use by a running Chrome{who}. \
-             Quit that Chrome or choose another folder.",
-            dir.display()
-        ));
+    if let Some(pid) = profile_held_with(dir, holder) {
+        return Err(held_error(dir, pid));
     }
     Ok(())
+}
+
+/// The "profile in use" error: names the lock, and how to clear a stale one.
+fn held_error(dir: &Path, pid: u32) -> anyhow::Error {
+    let lock = dir.join("SingletonLock");
+    let who = if pid == 0 {
+        "a process agent-controller can't identify".to_string()
+    } else {
+        format!("pid {pid}")
+    };
+    anyhow!(
+        "Chrome profile folder {} is in use by a running Chrome ({who}, per {}). \
+         Quit that Chrome or choose another folder. If {who} is not Chrome, the lock \
+         is stale and {} can be removed.",
+        dir.display(),
+        lock.display(),
+        lock.display()
+    )
+}
+
+/// Chrome's own default data folders on this platform (stable, Beta, Dev,
+/// Canary, Chromium), given the home folder and, on Windows, `%LOCALAPPDATA%`.
+fn default_chrome_data_dirs(home: Option<&Path>, local_app_data: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    if let Some(h) = home {
+        let base = h.join("Library/Application Support");
+        for d in [
+            "Google/Chrome",
+            "Google/Chrome Beta",
+            "Google/Chrome Dev",
+            "Google/Chrome Canary",
+            "Google/Chrome for Testing",
+            "Chromium",
+        ] {
+            out.push(base.join(d));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(l) = local_app_data {
+        for d in [
+            "Google\\Chrome\\User Data",
+            "Google\\Chrome Beta\\User Data",
+            "Google\\Chrome Dev\\User Data",
+            "Google\\Chrome SxS\\User Data",
+            "Chromium\\User Data",
+        ] {
+            out.push(l.join(d));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if let Some(h) = home {
+        let base = h.join(".config");
+        for d in [
+            "google-chrome",
+            "google-chrome-beta",
+            "google-chrome-unstable",
+            "chromium",
+        ] {
+            out.push(base.join(d));
+        }
+    }
+    let _ = (home, local_app_data);
+    out
+}
+
+/// Normalise a path for comparison: resolve symlinks where it exists, drop
+/// `.` parts, and fold case where the file system usually ignores it.
+fn comparable(p: &Path) -> PathBuf {
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        PathBuf::from(p.to_string_lossy().to_lowercase())
+    } else {
+        p
+    }
+}
+
+/// The default Chrome data folder `dir` is, or is inside, if any.
+fn default_chrome_data_dir_in(dir: &Path, defaults: &[PathBuf]) -> Option<PathBuf> {
+    let d = comparable(dir);
+    defaults
+        .iter()
+        .find(|def| d.starts_with(comparable(def)))
+        .cloned()
+}
+
+fn default_chrome_data_dir(dir: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    default_chrome_data_dir_in(dir, &default_chrome_data_dirs(home.as_deref(), local.as_deref()))
 }
 
 /// Launch Chrome with `--remote-debugging-port` and the session's profile
 /// (`launch.user_data_dir` when set, else `default_profile`, the isolated
 /// per-session one), sized per `launch`, then wait until the CDP HTTP
-/// endpoint is up. Left running after this process exits.
+/// endpoint is up. Left running after this process exits. Returns the
+/// browser pid and, when a caller-chosen profile was edited, a notice for the
+/// caller.
 pub async fn launch(
     port: u16,
     default_profile: PathBuf,
     launch: &LaunchConfig,
-) -> Result<Option<u32>> {
+) -> Result<(Option<u32>, Option<String>)> {
     let bin = find_chrome()
         .ok_or_else(|| anyhow!("Chrome not found. Set $CHROME_BIN or install Google Chrome."))?;
     let (profile_dir, chosen) = match &launch.user_data_dir {
@@ -130,11 +234,7 @@ pub async fn launch(
         None => (default_profile, false),
     };
     prepare_profile_dir(&profile_dir, chosen)?;
-    if let Some(notice) =
-        apply_download_restriction(&profile_dir, launch.denies_downloads(), chosen)?
-    {
-        eprintln!("{notice}");
-    }
+    let notice = apply_download_restriction(&profile_dir, launch.denies_downloads(), chosen)?;
 
     let mut cmd = Command::new(&bin);
     cmd.args(chrome_args(port, &profile_dir, launch))
@@ -151,7 +251,7 @@ pub async fn launch(
             .await
             .is_ok()
         {
-            return Ok(Some(pid));
+            return Ok((Some(pid), notice));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -191,20 +291,32 @@ pub fn apply_download_restriction(
     deny: bool,
     chosen: bool,
 ) -> Result<Option<String>> {
+    apply_download_restriction_with(profile_dir, deny, chosen, lock_holder)
+}
+
+fn apply_download_restriction_with(
+    profile_dir: &Path,
+    deny: bool,
+    chosen: bool,
+    holder: impl Fn(u32) -> LockHolder,
+) -> Result<Option<String>> {
     let prefs_path = profile_dir.join("Default").join("Preferences");
     let marker = profile_dir.join(DOWNLOAD_MARKER);
     if !deny && !marker.exists() {
         return Ok(None);
     }
-    if let Some(pid) = profile_held(profile_dir) {
-        return Err(anyhow!(
-            "Chrome profile folder {} is in use by a running Chrome (pid {pid}); \
-             not changing its download setting. Quit that Chrome first.",
-            profile_dir.display()
-        ));
+    if let Some(pid) = profile_held_with(profile_dir, holder) {
+        return Err(held_error(profile_dir, pid));
     }
     let text = match std::fs::read_to_string(&prefs_path) {
         Ok(t) => t,
+        // Restoring, but the preferences are gone (e.g. the profile was
+        // reset): nothing to restore. Drop the marker so it can't wedge
+        // later launches.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !deny => {
+            std::fs::remove_file(&marker).ok();
+            return Ok(None);
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !chosen => "{}".to_string(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(anyhow!(
@@ -275,6 +387,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.agent-controller-{}.tmp", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| anyhow!("writing {}: {e}", tmp.display()))?;
+    // Keep the original file's permissions (Chrome's Preferences is often 0600).
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Err(e) = std::fs::set_permissions(&tmp, meta.permissions()) {
+            std::fs::remove_file(&tmp).ok();
+            return Err(anyhow!("setting permissions on {}: {e}", tmp.display()));
+        }
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         std::fs::remove_file(&tmp).ok();
         anyhow!("replacing {}: {e}", path.display())
@@ -387,21 +506,83 @@ fn set_top_level(text: &str, key: &str, value: Option<&str>) -> String {
     }
 }
 
-/// The pid of a live Chrome holding `profile_dir` (its `SingletonLock`), or
-/// `None` if no lock exists or the lock is stale (that process is gone).
-/// A lock that can't be read as `<host>-<pid>` counts as held (pid 0).
+/// What is running under a `SingletonLock`'s pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockHolder {
+    /// No such process: the lock is stale.
+    Gone,
+    /// A Chrome/Chromium process.
+    Chrome,
+    /// Some other program reused the pid: the lock is stale.
+    Other,
+    /// A process exists but its executable can't be read.
+    Unknown,
+}
+
+/// The pid of a Chrome holding `profile_dir` (its `SingletonLock`), or `None`
+/// if there is no lock or it is stale: its pid is gone or now belongs to a
+/// program that isn't Chrome (a pid reused after a crash or reboot). A
+/// process whose executable can't be read counts as holding it, and so does a
+/// lock that can't be read as `<host>-<pid>` (pid 0).
+#[allow(dead_code)] // the entry point for callers outside this module
 pub fn profile_held(profile_dir: &Path) -> Option<u32> {
-    let lock = profile_dir.join("SingletonLock");
-    std::fs::symlink_metadata(&lock).ok()?;
+    profile_held_with(profile_dir, lock_holder)
+}
+
+fn profile_held_with(profile_dir: &Path, holder: impl Fn(u32) -> LockHolder) -> Option<u32> {
+    std::fs::symlink_metadata(profile_dir.join("SingletonLock")).ok()?;
     match singleton_pid(profile_dir) {
-        Some(pid) if pid_alive(pid) => Some(pid),
-        Some(_) => None,
+        Some(pid) => match holder(pid) {
+            LockHolder::Chrome | LockHolder::Unknown => Some(pid),
+            LockHolder::Gone | LockHolder::Other => None,
+        },
         None => Some(0),
     }
 }
 
+/// Whether an executable path is a Chrome/Chromium browser binary, by its
+/// exact file name: `Google Chrome` (and its Beta/Dev/Canary/for Testing
+/// apps) and `Chromium` on macOS, `chrome`/`chromium`/`google-chrome*`/
+/// `chromium-browser` on Linux, `chrome.exe`/`chromium.exe` on Windows. Only
+/// the browser process holds `SingletonLock`, so helpers need not match, and
+/// a program that merely has "chrome" in its name does not.
+fn is_chrome_exe(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    matches!(
+        name,
+        "chrome"
+            | "chromium"
+            | "chromium-browser"
+            | "google chrome"
+            | "google chrome beta"
+            | "google chrome dev"
+            | "google chrome canary"
+            | "google chrome for testing"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "google-chrome-unstable"
+    )
+}
+
+/// Classify the process running as `pid`.
+pub fn lock_holder(pid: u32) -> LockHolder {
+    if pid == 0 || !pid_exists(pid) {
+        return LockHolder::Gone;
+    }
+    match exe_path(pid) {
+        Some(p) if is_chrome_exe(&p) => LockHolder::Chrome,
+        Some(_) => LockHolder::Other,
+        None => LockHolder::Unknown,
+    }
+}
+
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
+fn pid_exists(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else { return false };
     if pid <= 0 {
         return false;
@@ -412,8 +593,31 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
+fn pid_exists(_pid: u32) -> bool {
     true
+}
+
+/// The executable path of `pid`, if the OS will say.
+#[cfg(target_os = "macos")]
+fn exe_path(pid: u32) -> Option<PathBuf> {
+    let pid = i32::try_from(pid).ok()?;
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    buf.truncate(n as usize);
+    Some(PathBuf::from(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn exe_path(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(not(unix))]
+fn exe_path(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 /// The pid in a profile's `SingletonLock` (a symlink to `<host>-<pid>`), the
@@ -614,8 +818,12 @@ mod tests {
         let original = r#"{"a":1}"#;
         write_prefs(&d, original);
         lock_with_live_pid(&d);
-        let e = apply_download_restriction(&d, true, true).unwrap_err().to_string();
-        assert!(e.contains("in use by a running Chrome"), "{e}");
+        for holder in [LockHolder::Chrome, LockHolder::Unknown] {
+            let e = apply_download_restriction_with(&d, true, true, |_| holder)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("in use by a running Chrome"), "{e}");
+        }
         assert_eq!(prefs_text(&d), original);
         assert!(!d.join(DOWNLOAD_MARKER).exists());
         // A stale lock (dead pid) is not a holder.
@@ -623,6 +831,142 @@ mod tests {
         std::os::unix::fs::symlink("host-4000000", d.join("SingletonLock")).unwrap();
         apply_download_restriction(&d, true, true).unwrap();
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_leftover_marker_without_preferences_is_dropped_not_fatal() {
+        // Denied once, then the profile was reset (Default/ deleted).
+        let d = tmp("dl-reset");
+        write_prefs(&d, r#"{"a":1}"#);
+        apply_download_restriction(&d, true, true).unwrap();
+        std::fs::remove_dir_all(d.join("Default")).unwrap();
+        // A plain launch must not fail: nothing to restore, marker removed.
+        assert_eq!(apply_download_restriction(&d, false, true).unwrap(), None);
+        assert!(!d.join(DOWNLOAD_MARKER).exists());
+        assert!(!d.join("Default/Preferences").exists(), "must not invent one");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editing_preferences_keeps_its_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("dl-mode");
+        write_prefs(&d, r#"{"a":1}"#);
+        let path = d.join("Default/Preferences");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        apply_download_restriction(&d, true, true).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        apply_download_restriction(&d, false, true).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_reused_pid_is_a_stale_lock() {
+        let d = tmp("lock-reuse");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("host-1", d.join("SingletonLock")).unwrap();
+        #[cfg(unix)]
+        {
+            assert_eq!(profile_held_with(&d, |_| LockHolder::Other), None);
+            assert_eq!(profile_held_with(&d, |_| LockHolder::Gone), None);
+            assert_eq!(profile_held_with(&d, |_| LockHolder::Chrome), Some(1));
+            assert_eq!(profile_held_with(&d, |_| LockHolder::Unknown), Some(1));
+        }
+        // No lock at all: not held, whatever the checker says.
+        let free = tmp("lock-none");
+        assert_eq!(profile_held_with(&free, |_| LockHolder::Chrome), None);
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::remove_dir_all(&free).ok();
+    }
+
+    #[test]
+    fn recognises_chrome_executables() {
+        for p in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/opt/google/chrome/chrome",
+            "/usr/lib/chromium/chromium",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium-browser",
+            "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
+        ] {
+            assert!(is_chrome_exe(Path::new(p)), "{p}");
+        }
+        #[cfg(windows)]
+        assert!(is_chrome_exe(Path::new(
+            "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        )));
+        for p in [
+            "/sbin/launchd",
+            "/usr/bin/python3",
+            "/bin/zsh",
+            // Has "chrome" in its name, but isn't the browser.
+            "/x/target/debug/deps/agent_controller_chrome-6d5a209985cf55af",
+            "/usr/local/bin/chromedriver",
+            "/Applications/Google Chrome.app/Contents/Frameworks/x/Google Chrome Helper (Renderer)",
+        ] {
+            assert!(!is_chrome_exe(Path::new(p)), "{p}");
+        }
+        // The real check: this test binary is alive but not Chrome; a pid
+        // past the system's range is gone.
+        #[cfg(unix)]
+        {
+            assert_eq!(lock_holder(std::process::id()), LockHolder::Other);
+            assert_eq!(lock_holder(4_000_000), LockHolder::Gone);
+        }
+    }
+
+    #[test]
+    fn refuses_chrome_default_data_folders() {
+        let home = tmp("home");
+        let local = tmp("local");
+        let defaults = default_chrome_data_dirs(Some(&home), Some(&local));
+        assert!(!defaults.is_empty());
+        for def in &defaults {
+            // The folder itself and anything inside it.
+            assert!(default_chrome_data_dir_in(def, &defaults).is_some(), "{}", def.display());
+            assert!(
+                default_chrome_data_dir_in(&def.join("Default"), &defaults).is_some(),
+                "{}",
+                def.display()
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let stable = home.join("Library/Application Support/Google/Chrome");
+            assert!(defaults.contains(&stable));
+            // Case and a trailing "." don't get around it.
+            let odd = home.join("Library/Application Support/google/CHROME/.");
+            assert!(default_chrome_data_dir_in(&odd, &defaults).is_some());
+            assert!(defaults.contains(&home.join("Library/Application Support/Google/Chrome Canary")));
+            assert!(defaults.contains(&home.join("Library/Application Support/Chromium")));
+        }
+        // A sibling or a separate automation folder is fine.
+        assert!(default_chrome_data_dir_in(&home.join("agent-profiles/research"), &defaults).is_none());
+        #[cfg(target_os = "macos")]
+        assert!(default_chrome_data_dir_in(
+            &home.join("Library/Application Support/Google/Chrome-automation"),
+            &defaults
+        )
+        .is_none());
+        std::fs::remove_dir_all(&home).ok();
+        std::fs::remove_dir_all(&local).ok();
+    }
+
+    #[test]
+    fn prepare_refuses_the_real_default_folder_before_writing() {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+        let defaults = default_chrome_data_dirs(Some(&home), None);
+        let Some(def) = defaults.first() else { return };
+        // A subfolder that does not exist yet: refused, and not created.
+        let probe = def.join(format!("ac-test-never-created-{}", std::process::id()));
+        let e = prepare_profile_dir(&probe, true).unwrap_err().to_string();
+        assert!(e.contains("default data folder"), "{e}");
+        assert!(!probe.exists());
     }
 
     #[test]
@@ -773,10 +1117,17 @@ mod tests {
             std::os::unix::fs::symlink("host-4000000", dir.join("SingletonLock")).unwrap();
             prepare_profile_dir(&dir, true).unwrap();
             std::fs::remove_file(dir.join("SingletonLock")).unwrap();
-            // A live holder does.
+            // A live Chrome holder does, and the error names the lock.
             lock_with_live_pid(&dir);
-            let e = prepare_profile_dir(&dir, true).unwrap_err().to_string();
+            let e = prepare_profile_dir_with(&dir, true, |_| LockHolder::Chrome)
+                .unwrap_err()
+                .to_string();
             assert!(e.contains("in use by a running Chrome"), "{e}");
+            assert!(e.contains("SingletonLock"), "{e}");
+            assert!(e.contains("can be removed"), "{e}");
+            // A pid reused by another program (here: this test binary) is a
+            // stale lock, through the real process check.
+            prepare_profile_dir(&dir, true).unwrap();
         }
         // A file: refused.
         let file = tmp.join("f");

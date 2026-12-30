@@ -194,6 +194,21 @@ fn text_result(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }] })
 }
 
+/// Append the session's notices (e.g. "the profile was changed") to a tool
+/// result as extra text items, so an MCP caller sees what a CLI user sees on
+/// stderr.
+fn with_notices(mut result: Value, notices: &[String]) -> Value {
+    if notices.is_empty() {
+        return result;
+    }
+    if let Some(items) = result.get_mut("content").and_then(|c| c.as_array_mut()) {
+        for n in notices {
+            items.push(json!({ "type": "text", "text": n }));
+        }
+    }
+    result
+}
+
 fn error_result(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
 }
@@ -261,9 +276,9 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
         takeover: args.get("takeover").and_then(|v| v.as_bool()).unwrap_or(false),
         launch: launch_overrides(args)?,
     };
-    let (ctrl, _id) = factory::create(store, backend, opts).await?;
+    let (ctrl, _id, notices) = factory::create(store, backend, opts).await?;
 
-    Ok(match name {
+    let result = match name {
         "navigate" => {
             let target = str_arg(args, "target").unwrap_or_default();
             ctrl.navigate(target).await?;
@@ -310,5 +325,25 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
             text_result(format!("uploaded {} file(s)", paths.len()))
         }
         other => return Err(anyhow::anyhow!("unknown tool: {other}")),
-    })
+    };
+    Ok(with_notices(result, &notices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notices_reach_the_tool_result() {
+        let r = with_notices(text_result("opened x".into()), &[]);
+        assert_eq!(r["content"].as_array().unwrap().len(), 1);
+        let r = with_notices(
+            text_result("opened x".into()),
+            &["note: set download_restrictions=3 in /p/Default/Preferences".into()],
+        );
+        let items = r["content"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["text"], "opened x");
+        assert!(items[1]["text"].as_str().unwrap().contains("download_restrictions=3"));
+    }
 }

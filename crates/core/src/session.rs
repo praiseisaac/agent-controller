@@ -46,6 +46,10 @@ pub struct SessionRecord {
     /// Breadcrumbs (last screen, snapshot time, ...).
     #[serde(default)]
     pub last: serde_json::Value,
+    /// Messages for the caller from opening this session (e.g. "the profile
+    /// was changed"). Not persisted; the CLI prints them, MCP returns them.
+    #[serde(skip)]
+    pub notices: Vec<String>,
 }
 
 impl SessionRecord {
@@ -60,6 +64,7 @@ impl SessionRecord {
             runtime: Runtime::default(),
             config: serde_json::Value::Null,
             last: serde_json::Value::Null,
+            notices: Vec::new(),
         }
     }
     pub fn touch(&mut self) {

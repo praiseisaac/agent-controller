@@ -96,9 +96,10 @@ control of the browser to whoever can connect.
   executables, documents or anything else a person might later open.
 - **`disable_extensions`.** Runs no extensions, so nothing third-party in the
   profile sees or changes the pages the agent drives.
-- **`disable_sync`.** Keeps the automation profile from signing in to or pulling
-  from a Google account, so its history, passwords and the agent's browsing stay
-  apart.
+- **`disable_sync`.** Turns off Chrome Sync, so the profile doesn't sync
+  history, passwords, bookmarks or the agent's browsing with a Google account. It
+  does not stop a page (or the agent) from signing in to Google; use a profile
+  that has no account in it if that matters.
 
 **`user_data_dir`: the profile folder.** By default every session gets an
 isolated profile under the session store, and that stays the default. Set this
@@ -109,12 +110,22 @@ account). Rules:
   path is taken from the current directory). It must be a directory or creatable,
   or the call fails with a clear error.
 - **Never point it at a profile a running Chrome holds.** agent-controller
-  refuses a folder whose `SingletonLock` names a live process: Chrome would hand
-  the launch to that instance and the debugging port would never come up. A
-  stale lock (its process is gone) does not block.
-- **Avoid your everyday Chrome profile.** The agent gets full control of it:
-  cookies, signed-in sessions, saved passwords, history. Use a profile made for
-  automation.
+  refuses a folder whose `SingletonLock` names a running Chrome/Chromium process:
+  Chrome would hand the launch to that instance and the debugging port would
+  never come up. A stale lock does not block: its process is gone, or its pid now
+  belongs to a program that isn't Chrome (a pid reused after a crash or reboot).
+  The error names the lock file and says it can be removed if that pid isn't
+  Chrome.
+- **Chrome's own default data folder is refused**, and so is anything inside it:
+  `~/Library/Application Support/Google/Chrome` (and its Beta, Dev, Canary,
+  "for Testing" and `Chromium` siblings) on macOS, `~/.config/google-chrome`
+  (`-beta`, `-unstable`, `chromium`) on Linux, and `%LOCALAPPDATA%\Google\Chrome\User
+  Data` (Beta, Dev, `Chrome SxS`, `Chromium`) on Windows. Chrome 136 and later
+  ignore `--remote-debugging-port` there, and it is the person's everyday profile.
+  The check runs before anything is written.
+- **Avoid your everyday Chrome profile** even when it lives elsewhere. The agent
+  gets full control of it: cookies, signed-in sessions, saved passwords, history.
+  Use a profile made for automation.
 
 **How `deny_downloads` holds.** CDP's `Browser.setDownloadBehavior` lasts only
 while the connection that set it is open, and agent-controller connects afresh
@@ -130,7 +141,13 @@ on each command, so it cannot be the only layer. Two layers apply:
    resumed session it does so only after confirming that the browser on the port
    is this session's: the pid in the session profile's `SingletonLock` must be
    the browser pid CDP reports (`SystemInfo.getProcessInfo`). If that can't be
-   confirmed, it prints a warning and sends nothing.
+   confirmed, it sends nothing, and:
+   - when the call itself asks for denial (the flag, the MCP argument, or
+     `config.toml`), the call **fails with an error**. A caller who asked for
+     downloads to be refused never gets a silent success;
+   - when only the session's record asks (an earlier launch denied downloads),
+     the call goes on with a warning: on stderr for the CLI, and as an extra
+     text item in the MCP tool result.
 
 Once a session has denied downloads it keeps denying them on resume, flag or
 not. Asking for `--deny-downloads` on a resume of a session launched without it
@@ -145,15 +162,21 @@ Because the profile may be a person's real one, the preference write is careful:
 - On a caller-chosen profile, a missing or unparsable `Default/Preferences` is
   an error, not a file made up for it. Start that profile once without
   `--deny-downloads` so Chrome creates one.
-- When it changes a caller-chosen profile it prints a one-line notice saying so
-  and how the value is restored.
+- When it changes a caller-chosen profile it gives a one-line notice saying so
+  and how the value is restored (stderr for the CLI, an extra text item in the
+  MCP tool result).
+- If the profile's `Default/Preferences` is gone when the value would be
+  restored (for example, the profile was reset), there is nothing to restore:
+  the marker is removed and the launch goes on.
+- It keeps the file's permissions (Chrome usually makes it `0600`).
 - It edits the `Default` profile inside the folder. If you pass
   `--profile-directory` in `args`, that other profile is not covered by the
   preference, only by the per-call CDP layer.
 
 On Windows there is no `SingletonLock` symlink, so the ownership check can't
-confirm a resumed browser: the CDP layer is skipped with a warning there and the
-preference layer does the work.
+confirm a resumed browser. A resumed call that asks for `deny_downloads` fails
+there; a resume without it gets the warning, and the preference layer set at
+cold start still blocks downloads.
 
 | option | chrome | firefox | safari |
 |---|---|---|---|

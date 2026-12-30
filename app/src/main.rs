@@ -319,7 +319,10 @@ async fn run() -> Result<()> {
         takeover: cli.takeover,
         launch: launch_overrides(&cli)?,
     };
-    let (ctrl, id) = factory::create(&store, backend, opts).await?;
+    let (ctrl, id, notices) = factory::create(&store, backend, opts).await?;
+    for n in &notices {
+        eprintln!("{n}");
+    }
 
     match cli.command {
         Command::Use { target } => {
