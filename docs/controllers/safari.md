@@ -43,7 +43,20 @@ busy-session error) and prints the enable instructions when it's off.
 
 `--session <name>` → its own `safaridriver` port + WebDriver session. The
 `sessionId` is stored in `session.json` (`config.session_id`) and reused if still
-alive; otherwise a new session (and Safari window) is created. `@ref`s are the
+alive; otherwise a new session (and Safari window) is created.
+
+**Which port, and whose driver.** The port comes from the record
+(`config.port`), else a hash of the name in 9500–9599. Ownership is the stored
+`sessionId` being alive there (only this session knows it), or the
+safaridriver there being the pid this session spawned (`runtime.pids`) on its
+recorded port. A safaridriver that is neither, or any other program on the
+port, is left alone: this session starts its own safaridriver on a free port
+(`note:` on stderr) and records it. Port 9599 is `doctor`'s probe; a name that
+hashes there moves off it. A started driver is saved to the session at once,
+so if creating the WebDriver session then fails (Remote Automation off), the
+retry reuses that driver rather than starting another. Records from older
+builds already hold `config.port` (the hash) and the driver's pid, and get the
+same check; a record with no port uses the hash. `@ref`s are the
 page's `data-abf-ref` attributes.
 
 ## Launch settings

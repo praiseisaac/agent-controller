@@ -822,6 +822,48 @@ fn browser_pid(info: &serde_json::Value) -> Option<u32> {
         .and_then(|id| u32::try_from(id).ok())
 }
 
+/// The browser process id the Chrome on `port` reports over CDP
+/// (`SystemInfo.getProcessInfo`), or `None` if it can't be read. Used where
+/// there is no `SingletonLock` to compare with (Windows).
+#[cfg_attr(unix, allow(dead_code))]
+pub async fn browser_pid_on(port: u16) -> Option<u32> {
+    let version: serde_json::Value = reqwest::get(format!("http://127.0.0.1:{port}/json/version"))
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let ws = version.get("webSocketDebuggerUrl")?.as_str()?;
+    let cdp = crate::cdp::CdpClient::connect(ws).await.ok()?;
+    let info = cdp
+        .send("SystemInfo.getProcessInfo", serde_json::json!({}))
+        .await
+        .ok()?;
+    browser_pid(&info)
+}
+
+/// Stop a Chrome this call just launched (and only that one): SIGTERM, so it
+/// releases its profile lock. Best effort.
+pub fn terminate(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(p) = i32::try_from(pid) {
+        if p > 0 {
+            unsafe {
+                libc::kill(p, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// Find (or create) a page target and return its `webSocketDebuggerUrl`.
 pub async fn page_ws(port: u16) -> Result<String> {
     let list: Vec<serde_json::Value> = reqwest::get(format!("http://127.0.0.1:{port}/json"))

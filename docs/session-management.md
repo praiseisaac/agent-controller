@@ -87,8 +87,9 @@ to drift.
 ```
 
 `config` is an opaque `serde_json::Value` to core — each backend defines its shape
-(ios-sim: gRPC port; browsers: debug port plus the `launch` settings the running
-browser was started with; mac: pid/bundle).
+(ios-sim: gRPC port; browsers: the debug port actually in use plus the `launch`
+settings the running browser was started with; mac: pid/bundle). See "Ports"
+below for how the port is chosen and checked.
 
 ## User config (`config.toml`)
 
@@ -223,14 +224,47 @@ The controller carries a `SessionHandle { store, id }` so it writes breadcrumbs 
 it works: `snapshot()` → `refs.json` + `last.snapshot_at`; `screenshot()` →
 `screenshots/`; every command bumps `last_used_at`.
 
+## Ports: chosen, recorded, owned
+
+Every backend that keeps a server between calls listens on a local port:
+Chrome's CDP port, Firefox's BiDi port and its daemon, `safaridriver`, ios-sim's
+`idb_companion`. A session's **first choice** is a hash of its name (UDID for
+ios-sim) into a small block. A hash can collide: two different names can land
+on the same port. So:
+
+- **Whatever answers on a port is never assumed to be this session's.** Each
+  backend proves ownership before attaching (table below). A server it can't
+  prove is left alone: nothing is sent to it beyond the probe.
+- **Cold start on a taken port picks another one** (`core::ports::choose_port`:
+  the next free port in the block, then any port the OS gives). It prints a
+  `note:` naming both ports.
+- **The port in use is recorded** in `session.json` (`config.port`; ios-sim
+  `config.grpc_port`; Firefox also `config.daemon`), and later calls look there
+  first. A port is saved as soon as its server starts, so a call that fails
+  later (or is interrupted) leaves a server the next call finds, not a
+  stranded one. Records from older builds already hold a port (the hash), so
+  they get the same ownership check; a record with no port uses the hash.
+- **"Free" means nothing binds or answers on 127.0.0.1**: a bind alone misses
+  a server on the wildcard address on macOS (`SO_REUSEADDR`), so a connect is
+  tried too.
+
+| backend | ports | ownership proof | when it can't be proven |
+|---|---|---|---|
+| chrome | CDP, 9400–9499 | the pid in the session profile's `SingletonLock` is the browser pid CDP reports (`SystemInfo.getProcessInfo`). If no live Chrome holds the profile, the browser on the port is not contacted at all | refuses if this session's own Chrome is still alive (a second launch on its profile would hand off to it); otherwise cold-starts on a free port. Waits up to 15 s first when its profile is held but the port is silent (a launch in progress). Windows (no `SingletonLock`): the CDP browser pid must be one in the session's `runtime.pids` |
+| firefox | BiDi 9300–9399, daemon 9700–9799 | the daemon answers `ping` with its session name, profile folder and BiDi port; the name and profile must match | another session's daemon: start our own on free ports. A daemon from an older build (no identity), or this session's Firefox still running after its daemon died: refused, naming that Firefox |
+| safari | safaridriver 9500–9599 (9599 is `doctor`'s probe) | the stored WebDriver `sessionId` is alive there (only this session knows it), or the safaridriver there is the pid this session spawned on its recorded port | start our own safaridriver on a free port |
+| ios-sim | companion 11000–11999 | the companion's `describe` reports this simulator's UDID | start a companion for this simulator on a free port |
+
+Widening the blocks would only make collisions rarer; the ownership check is
+what makes them harmless.
+
 ## Liveness & reuse (the payoff)
 
 `runtime.endpoint`/`pids` let a new invocation **re-attach to the already-running
 backend** rather than cold-starting:
 
-- ios-sim: probe the recorded gRPC port; reuse if the companion answers, else
-  respawn and rewrite `runtime`. (Replaces today's UDID-hash port + blind probe
-  with a recorded per-session port.)
+- ios-sim: probe the recorded gRPC port (else the UDID hash); reuse if the
+  companion there serves this UDID, else spawn one on a free port and record it.
 - browsers (later): recorded daemon socket/pid, mirroring agent-browser-firefox's
   instance registry, plus the isolated `profile/` under the session.
 

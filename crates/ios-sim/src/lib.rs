@@ -64,7 +64,7 @@ impl IosSimController {
         log.push("agent-controller");
         let _ = std::fs::create_dir_all(&log);
         log.push(format!("companion-{udid}.log"));
-        let (endpoint, _pid) = companion::ensure(&udid, &log).await?;
+        let (endpoint, _port, _pid) = companion::ensure(&udid, None, &log).await?;
         let mut base = std::env::temp_dir();
         base.push("agent-controller");
         let paths = SessionPaths {
@@ -383,7 +383,8 @@ impl BackendFactory for IosSimFactory {
         let udid = rec.target.clone();
         ensure_booted(&udid)?;
         let paths = store.paths(&rec.id)?;
-        let (endpoint, pid) = companion::ensure(&udid, &paths.log).await?;
+        let recorded = agent_controller_core::ports::recorded_port(&rec.config, "grpc_port");
+        let (endpoint, port, pid) = companion::ensure(&udid, recorded, &paths.log).await?;
         rec.runtime.endpoint = Some(endpoint.clone());
         rec.runtime.alive = true;
         if let Some(p) = pid {
@@ -391,7 +392,7 @@ impl BackendFactory for IosSimFactory {
                 rec.runtime.pids.push(p);
             }
         }
-        rec.config = serde_json::json!({ "grpc_port": companion::port_for(&udid) });
+        rec.config = serde_json::json!({ "grpc_port": port });
         Ok(Box::new(IosSimController::open(udid, endpoint, paths)))
     }
 }
