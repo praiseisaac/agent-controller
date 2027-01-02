@@ -278,7 +278,10 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
     };
     let (ctrl, _id, notices) = factory::create(store, backend, opts).await?;
 
-    let result = match name {
+    // Notices ride on the result whether the tool succeeds or fails: a
+    // cold start may have changed a profile even if the call then errors.
+    let result: Result<Value> = async {
+        Ok(match name {
         "navigate" => {
             let target = str_arg(args, "target").unwrap_or_default();
             ctrl.navigate(target).await?;
@@ -325,8 +328,13 @@ async fn run_tool(store: &SessionStore, name: &str, args: &Value) -> Result<Valu
             text_result(format!("uploaded {} file(s)", paths.len()))
         }
         other => return Err(anyhow::anyhow!("unknown tool: {other}")),
-    };
-    Ok(with_notices(result, &notices))
+        })
+    }
+    .await;
+    Ok(match result {
+        Ok(v) => with_notices(v, &notices),
+        Err(e) => with_notices(error_result(format!("{e:#}")), &notices),
+    })
 }
 
 #[cfg(test)]
@@ -345,5 +353,10 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["text"], "opened x");
         assert!(items[1]["text"].as_str().unwrap().contains("download_restrictions=3"));
+        // Error results carry them too, and stay errors.
+        let r = with_notices(error_result("navigation failed".into()), &["note: x".into()]);
+        assert_eq!(r["isError"], true);
+        assert_eq!(r["content"].as_array().unwrap().len(), 2);
+        assert_eq!(r["content"][1]["text"], "note: x");
     }
 }

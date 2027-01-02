@@ -110,12 +110,18 @@ account). Rules:
   path is taken from the current directory). It must be a directory or creatable,
   or the call fails with a clear error.
 - **Never point it at a profile a running Chrome holds.** agent-controller
-  refuses a folder whose `SingletonLock` names a running Chrome/Chromium process:
+  refuses a folder whose `SingletonLock` names a running browser process:
   Chrome would hand the launch to that instance and the debugging port would
-  never come up. A stale lock does not block: its process is gone, or its pid now
-  belongs to a program that isn't Chrome (a pid reused after a crash or reboot).
-  The error names the lock file and says it can be removed if that pid isn't
-  Chrome.
+  never come up. When unsure, it treats the lock as held. A lock is stale, and
+  does not block, only when its process is gone or its pid now belongs to a
+  program that is clearly not a browser (a pid reused after a crash or reboot).
+  A known Chrome/Chromium name, the file name of `$CHROME_BIN` (Brave, Edge and
+  so on), a binary Linux marks `(deleted)` after an upgrade, and any name that
+  looks like a browser all count as holders. The error names the lock file and
+  says it can be removed if that pid isn't a browser.
+- **Windows:** there is no `SingletonLock`. A `lockfile` in the folder counts as
+  held (Chrome keeps it there while running). Its holder can't be identified, so
+  a stale `lockfile` left by a crash blocks until you delete it.
 - **Chrome's own default data folder is refused**, and so is anything inside it:
   `~/Library/Application Support/Google/Chrome` (and its Beta, Dev, Canary,
   "for Testing" and `Chromium` siblings) on macOS, `~/.config/google-chrome`
@@ -132,7 +138,12 @@ while the connection that set it is open, and agent-controller connects afresh
 on each command, so it cannot be the only layer. Two layers apply:
 
 1. **On cold start**, agent-controller sets Chrome's `download_restrictions`
-   preference to `3` (block all downloads) in `<profile>/Default/Preferences`.
+   preference to `3` (block all downloads) in the Preferences of the profile
+   Chrome will open inside the folder. That profile is the `--profile-directory`
+   you pass in `args`, else the folder's last-used profile (`profile.last_used`
+   in `Local State`), else `Default`. When you didn't pass one, agent-controller
+   adds `--profile-directory=<that profile>`, so Chrome opens exactly the profile
+   it edited.
    This holds for the browser's whole life, between commands too. It records
    the value it replaced in `<profile>/.agent-controller-download-restrictions`.
    The next cold start of that profile without `deny_downloads` puts the old
@@ -163,15 +174,18 @@ Because the profile may be a person's real one, the preference write is careful:
   an error, not a file made up for it. Start that profile once without
   `--deny-downloads` so Chrome creates one.
 - When it changes a caller-chosen profile it gives a one-line notice saying so
-  and how the value is restored (stderr for the CLI, an extra text item in the
-  MCP tool result).
+  and how the value is restored: on stderr for the CLI, and as an extra text
+  item in the MCP tool result, including an error result.
 - If the profile's `Default/Preferences` is gone when the value would be
   restored (for example, the profile was reset), there is nothing to restore:
   the marker is removed and the launch goes on.
 - It keeps the file's permissions (Chrome usually makes it `0600`).
-- It edits the `Default` profile inside the folder. If you pass
-  `--profile-directory` in `args`, that other profile is not covered by the
-  preference, only by the per-call CDP layer.
+- The notice names the profile it changed. The restore goes back to that same
+  profile (recorded in the marker), even if another profile was used since.
+- If the Preferences can't be parsed when the value would be restored (for
+  example, a crash truncated it), the file is left alone and the launch goes on
+  with a warning that names the marker file. With `deny_downloads` set, a file
+  that can't be parsed is still an error.
 
 On Windows there is no `SingletonLock` symlink, so the ownership check can't
 confirm a resumed browser. A resumed call that asks for `deny_downloads` fails

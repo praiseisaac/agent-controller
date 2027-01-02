@@ -59,7 +59,12 @@ pub fn find_chrome() -> Option<String> {
 /// `profile_dir`, per `launch`. Each flag is its own argv entry: nothing here
 /// goes through a shell. With a default `launch` this is the argv agent-controller
 /// has always used.
-pub fn chrome_args(port: u16, profile_dir: &Path, launch: &LaunchConfig) -> Vec<String> {
+pub fn chrome_args(
+    port: u16,
+    profile_dir: &Path,
+    launch: &LaunchConfig,
+    profile_directory: Option<&str>,
+) -> Vec<String> {
     let (w, h) = launch.window_size();
     let mut args = vec![
         format!("--remote-debugging-port={port}"),
@@ -80,6 +85,9 @@ pub fn chrome_args(port: u16, profile_dir: &Path, launch: &LaunchConfig) -> Vec<
     }
     if launch.disables_sync() {
         args.push("--disable-sync".to_string());
+    }
+    if let Some(p) = profile_directory {
+        args.push(format!("--profile-directory={p}"));
     }
     args.extend(launch.args.iter().cloned());
     args.push("about:blank".to_string());
@@ -128,7 +136,11 @@ fn prepare_profile_dir_with(
 
 /// The "profile in use" error: names the lock, and how to clear a stale one.
 fn held_error(dir: &Path, pid: u32) -> anyhow::Error {
-    let lock = dir.join("SingletonLock");
+    let lock = if cfg!(windows) {
+        dir.join("lockfile")
+    } else {
+        dir.join("SingletonLock")
+    };
     let who = if pid == 0 {
         "a process agent-controller can't identify".to_string()
     } else {
@@ -234,10 +246,23 @@ pub async fn launch(
         None => (default_profile, false),
     };
     prepare_profile_dir(&profile_dir, chosen)?;
-    let notice = apply_download_restriction(&profile_dir, launch.denies_downloads(), chosen)?;
+    let given = profile_directory_arg(&launch.args);
+    let profile_name = match &given {
+        Some(p) => p.clone(),
+        None => last_used_profile(&profile_dir),
+    };
+    let notice = apply_download_restriction(
+        &profile_dir,
+        &profile_name,
+        launch.denies_downloads(),
+        chosen,
+    )?;
+    // When denying without a --profile-directory of the caller's, name the
+    // profile that was edited, so Chrome opens exactly that one.
+    let pin = (launch.denies_downloads() && given.is_none()).then_some(profile_name.as_str());
 
     let mut cmd = Command::new(&bin);
-    cmd.args(chrome_args(port, &profile_dir, launch))
+    cmd.args(chrome_args(port, &profile_dir, launch, pin))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -266,6 +291,56 @@ const BLOCK_ALL_DOWNLOADS: i64 = 3;
 /// `download_restrictions`; records the value it replaced.
 pub const DOWNLOAD_MARKER: &str = ".agent-controller-download-restrictions";
 
+/// The `--profile-directory` a caller passed through `args`, if any
+/// (`--profile-directory=X` or `--profile-directory X`; the last one wins, as
+/// in Chrome).
+pub fn profile_directory_arg(args: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if let Some(v) = a.strip_prefix("--profile-directory=") {
+            found = Some(v.to_string());
+        } else if a == "--profile-directory" {
+            if let Some(v) = it.next() {
+                found = Some(v.clone());
+            }
+        }
+    }
+    found
+}
+
+/// The profile Chrome opens in `profile_dir` when none is named: the
+/// `profile.last_used` in its `Local State`, else `Default`.
+pub fn last_used_profile(profile_dir: &Path) -> String {
+    std::fs::read_to_string(profile_dir.join("Local State"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.pointer("/profile/last_used")
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+        })
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or_else(|| "Default".to_string())
+}
+
+/// A profile name is one folder inside the data folder: no separators, no
+/// `..`, not empty.
+fn check_profile_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(anyhow!(
+            "Chrome profile name {name:?} is not a folder name; not changing its download setting"
+        ));
+    }
+    Ok(())
+}
+
 /// Make the profile refuse (or stop refusing) downloads before Chrome starts.
 ///
 /// CDP's `Browser.setDownloadBehavior` lasts only while the connection that
@@ -288,23 +363,39 @@ pub const DOWNLOAD_MARKER: &str = ".agent-controller-download-restrictions";
 /// Returns a one-line notice to show when a `chosen` profile was changed.
 pub fn apply_download_restriction(
     profile_dir: &Path,
+    profile_name: &str,
     deny: bool,
     chosen: bool,
 ) -> Result<Option<String>> {
-    apply_download_restriction_with(profile_dir, deny, chosen, lock_holder)
+    apply_download_restriction_with(profile_dir, profile_name, deny, chosen, lock_holder)
 }
 
 fn apply_download_restriction_with(
     profile_dir: &Path,
+    profile_name: &str,
     deny: bool,
     chosen: bool,
     holder: impl Fn(u32) -> LockHolder,
 ) -> Result<Option<String>> {
-    let prefs_path = profile_dir.join("Default").join("Preferences");
     let marker = profile_dir.join(DOWNLOAD_MARKER);
     if !deny && !marker.exists() {
         return Ok(None);
     }
+    let recorded: Option<serde_json::Value> = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    // Restoring goes back to the profile that was edited; denying edits the
+    // one Chrome will open.
+    let profile_name = if deny {
+        profile_name.to_string()
+    } else {
+        recorded
+            .as_ref()
+            .and_then(|v| v.get("profile").and_then(|p| p.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "Default".to_string())
+    };
+    check_profile_name(&profile_name)?;
+    let prefs_path = profile_dir.join(&profile_name).join("Preferences");
     if let Some(pid) = profile_held_with(profile_dir, holder) {
         return Err(held_error(profile_dir, pid));
     }
@@ -320,7 +411,7 @@ fn apply_download_restriction_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !chosen => "{}".to_string(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(anyhow!(
-                "--deny-downloads: {} has no Default/Preferences, so its download \
+                "--deny-downloads: {} has no {profile_name}/Preferences, so its download \
                  setting can't be changed safely. Start this profile once without \
                  --deny-downloads (or with Chrome) so it creates one, then retry.",
                 profile_dir.display()
@@ -330,6 +421,17 @@ fn apply_download_restriction_with(
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(v) if v.is_object() => {}
+        // Restoring into a damaged file: leave it alone (Chrome repairs or
+        // resets it) and let the launch go on, saying why.
+        _ if !deny => {
+            return Ok(Some(format!(
+                "warning: could not restore the download setting agent-controller changed: \
+                 {} is not valid JSON, so it was left alone. Downloads may still be blocked \
+                 in this profile. Delete {} to stop this warning.",
+                prefs_path.display(),
+                marker.display()
+            )))
+        }
         _ => {
             return Err(anyhow!(
                 "Chrome preferences {} is not a JSON object; not changing it",
@@ -343,26 +445,29 @@ fn apply_download_restriction_with(
             let previous = current.clone().map(serde_json::Value::String);
             atomic_write(
                 &marker,
-                serde_json::json!({ "previous": previous }).to_string().as_bytes(),
+                serde_json::json!({ "previous": previous, "profile": profile_name })
+                    .to_string()
+                    .as_bytes(),
             )?;
         }
         (
             set_top_level(&text, DOWNLOAD_RESTRICTIONS_PREF, Some(&BLOCK_ALL_DOWNLOADS.to_string())),
             format!(
-                "note: set download_restrictions=3 (block all downloads) in {}; the previous \
-                 value is restored the next time this profile is cold-started without --deny-downloads",
+                "note: set download_restrictions=3 (block all downloads) in Chrome profile \
+                 {profile_name:?} ({}); the previous value is restored the next time this \
+                 folder is cold-started without --deny-downloads",
                 prefs_path.display()
             ),
         )
     } else {
-        let previous = std::fs::read_to_string(&marker)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        let previous = recorded
+            .as_ref()
             .and_then(|v| v.get("previous").and_then(|p| p.as_str()).map(str::to_string));
         (
             set_top_level(&text, DOWNLOAD_RESTRICTIONS_PREF, previous.as_deref()),
             format!(
-                "note: restored the download setting agent-controller had changed in {}",
+                "note: restored the download setting agent-controller had changed in Chrome \
+                 profile {profile_name:?} ({})",
                 prefs_path.display()
             ),
         )
@@ -530,6 +635,12 @@ pub fn profile_held(profile_dir: &Path) -> Option<u32> {
 }
 
 fn profile_held_with(profile_dir: &Path, holder: impl Fn(u32) -> LockHolder) -> Option<u32> {
+    // Windows Chrome has no SingletonLock; it keeps `lockfile` in the folder
+    // while it runs. Its holder can't be identified, so a present lockfile
+    // counts as held (pid 0); a stale one can be deleted by hand.
+    if cfg!(windows) && windows_lockfile_present(profile_dir) {
+        return Some(0);
+    }
     std::fs::symlink_metadata(profile_dir.join("SingletonLock")).ok()?;
     match singleton_pid(profile_dir) {
         Some(pid) => match holder(pid) {
@@ -540,33 +651,66 @@ fn profile_held_with(profile_dir: &Path, holder: impl Fn(u32) -> LockHolder) -> 
     }
 }
 
-/// Whether an executable path is a Chrome/Chromium browser binary, by its
-/// exact file name: `Google Chrome` (and its Beta/Dev/Canary/for Testing
-/// apps) and `Chromium` on macOS, `chrome`/`chromium`/`google-chrome*`/
-/// `chromium-browser` on Linux, `chrome.exe`/`chromium.exe` on Windows. Only
-/// the browser process holds `SingletonLock`, so helpers need not match, and
-/// a program that merely has "chrome" in its name does not.
-fn is_chrome_exe(path: &Path) -> bool {
+/// Whether Chrome's Windows `lockfile` is in `profile_dir`.
+fn windows_lockfile_present(profile_dir: &Path) -> bool {
+    profile_dir.join("lockfile").exists()
+}
+
+/// Known Chrome/Chromium browser executable names (lower case, no `.exe`).
+const CHROME_EXE_NAMES: &[&str] = &[
+    "chrome",
+    "chromium",
+    "chromium-browser",
+    "google chrome",
+    "google chrome beta",
+    "google chrome dev",
+    "google chrome canary",
+    "google chrome for testing",
+    "google-chrome",
+    "google-chrome-stable",
+    "google-chrome-beta",
+    "google-chrome-unstable",
+];
+
+/// Words in an executable name that suggest a Chromium-based browser we don't
+/// know by exact name (Brave, Edge, Vivaldi, Opera, a helper...). Such a
+/// process is not proof of a stale lock, so it is treated as a possible holder.
+const BROWSERISH: &[&str] = &["chrome", "chromium", "brave", "edge", "vivaldi", "opera", "yandex"];
+
+/// Lower-cased file name of an executable, without `.exe` and without the
+/// ` (deleted)` Linux appends to `/proc/<pid>/exe` after a package upgrade
+/// replaced the binary of a still-running browser.
+fn exe_name(path: &Path) -> String {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
-    matches!(
-        name,
-        "chrome"
-            | "chromium"
-            | "chromium-browser"
-            | "google chrome"
-            | "google chrome beta"
-            | "google chrome dev"
-            | "google chrome canary"
-            | "google chrome for testing"
-            | "google-chrome"
-            | "google-chrome-stable"
-            | "google-chrome-beta"
-            | "google-chrome-unstable"
-    )
+    let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+    name.strip_suffix(".exe").unwrap_or(name).to_string()
+}
+
+/// Classify a lock holder's executable. `Chrome`: a known Chrome/Chromium
+/// name, or the same file name as the browser agent-controller launches
+/// (`$CHROME_BIN`, e.g. Brave or Edge). `Unknown` (still treated as holding
+/// the profile): a name that looks like some browser. `Other` (a reused pid,
+/// the lock is stale) only for a name that clearly isn't a browser.
+fn classify_exe(path: &Path, launched_bin: Option<&Path>) -> LockHolder {
+    let name = exe_name(path);
+    if CHROME_EXE_NAMES.contains(&name.as_str())
+        || launched_bin.is_some_and(|b| !name.is_empty() && exe_name(b) == name)
+    {
+        LockHolder::Chrome
+    } else if BROWSERISH.iter().any(|w| name.contains(w)) {
+        LockHolder::Unknown
+    } else {
+        LockHolder::Other
+    }
+}
+
+/// Whether an executable path is certainly a Chrome/Chromium browser binary.
+#[cfg(test)]
+fn is_chrome_exe(path: &Path) -> bool {
+    classify_exe(path, None) == LockHolder::Chrome
 }
 
 /// Classify the process running as `pid`.
@@ -575,8 +719,7 @@ pub fn lock_holder(pid: u32) -> LockHolder {
         return LockHolder::Gone;
     }
     match exe_path(pid) {
-        Some(p) if is_chrome_exe(&p) => LockHolder::Chrome,
-        Some(_) => LockHolder::Other,
+        Some(p) => classify_exe(&p, find_chrome().as_deref().map(Path::new)),
         None => LockHolder::Unknown,
     }
 }
@@ -748,7 +891,7 @@ mod tests {
     #[test]
     fn default_launch_writes_no_download_pref() {
         let d = tmp("dl-default");
-        assert_eq!(apply_download_restriction(&d, false, false).unwrap(), None);
+        assert_eq!(apply_download_restriction(&d, "Default", false, false).unwrap(), None);
         assert!(!d.join("Default/Preferences").exists());
         assert!(!d.join(DOWNLOAD_MARKER).exists());
         std::fs::remove_dir_all(&d).ok();
@@ -758,12 +901,12 @@ mod tests {
     fn deny_sets_the_pref_and_a_later_plain_launch_restores_it() {
         // Fresh per-session profile: pref set, then removed again.
         let d = tmp("dl-fresh");
-        assert_eq!(apply_download_restriction(&d, true, false).unwrap(), None);
+        assert_eq!(apply_download_restriction(&d, "Default", true, false).unwrap(), None);
         assert_eq!(prefs(&d)[DOWNLOAD_RESTRICTIONS_PREF], 3);
         assert!(d.join(DOWNLOAD_MARKER).exists());
         // Denying twice keeps the original "previous" (none).
-        apply_download_restriction(&d, true, false).unwrap();
-        apply_download_restriction(&d, false, false).unwrap();
+        apply_download_restriction(&d, "Default", true, false).unwrap();
+        apply_download_restriction(&d, "Default", false, false).unwrap();
         assert!(prefs(&d).get(DOWNLOAD_RESTRICTIONS_PREF).is_none());
         assert!(!d.join(DOWNLOAD_MARKER).exists());
         std::fs::remove_dir_all(&d).ok();
@@ -774,13 +917,13 @@ mod tests {
         let d = tmp("dl-existing");
         let original = "{\"browser\":{\"x\":[1,{\"download_restrictions\":9}]},\n \"download_restrictions\" : 1,\"homepage\":\"https://e.com/,}\"}";
         write_prefs(&d, original);
-        let notice = apply_download_restriction(&d, true, true).unwrap().unwrap();
+        let notice = apply_download_restriction(&d, "Default", true, true).unwrap().unwrap();
         assert!(notice.contains("download_restrictions=3"), "{notice}");
         assert!(notice.contains("restored"), "{notice}");
         let denied = prefs_text(&d);
         // Only the top-level value changed; the nested key is untouched.
         assert_eq!(denied, original.replace(": 1,", ": 3,"));
-        assert!(apply_download_restriction(&d, false, true).unwrap().is_some());
+        assert!(apply_download_restriction(&d, "Default", false, true).unwrap().is_some());
         assert_eq!(prefs_text(&d), original);
         assert!(!d.join(DOWNLOAD_MARKER).exists());
         std::fs::remove_dir_all(&d).ok();
@@ -789,9 +932,9 @@ mod tests {
         let d = tmp("dl-insert");
         let original = r#"{"a":1,"b":{"c":2}}"#;
         write_prefs(&d, original);
-        apply_download_restriction(&d, true, true).unwrap();
+        apply_download_restriction(&d, "Default", true, true).unwrap();
         assert_eq!(prefs_text(&d), r#"{"download_restrictions":3,"a":1,"b":{"c":2}}"#);
-        apply_download_restriction(&d, false, true).unwrap();
+        apply_download_restriction(&d, "Default", false, true).unwrap();
         assert_eq!(prefs_text(&d), original);
         std::fs::remove_dir_all(&d).ok();
     }
@@ -799,15 +942,15 @@ mod tests {
     #[test]
     fn chosen_profile_without_good_preferences_is_refused() {
         let d = tmp("dl-missing");
-        let e = apply_download_restriction(&d, true, true).unwrap_err().to_string();
+        let e = apply_download_restriction(&d, "Default", true, true).unwrap_err().to_string();
         assert!(e.contains("no Default/Preferences"), "{e}");
         assert!(!d.join("Default/Preferences").exists(), "must not invent one");
         assert!(!d.join(DOWNLOAD_MARKER).exists());
         write_prefs(&d, "not json");
-        assert!(apply_download_restriction(&d, true, true).is_err());
+        assert!(apply_download_restriction(&d, "Default", true, true).is_err());
         assert_eq!(prefs_text(&d), "not json");
         // The per-session profile fails closed on a bad file too.
-        assert!(apply_download_restriction(&d, true, false).is_err());
+        assert!(apply_download_restriction(&d, "Default", true, false).is_err());
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -819,7 +962,7 @@ mod tests {
         write_prefs(&d, original);
         lock_with_live_pid(&d);
         for holder in [LockHolder::Chrome, LockHolder::Unknown] {
-            let e = apply_download_restriction_with(&d, true, true, |_| holder)
+            let e = apply_download_restriction_with(&d, "Default", true, true, |_| holder)
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("in use by a running Chrome"), "{e}");
@@ -829,7 +972,7 @@ mod tests {
         // A stale lock (dead pid) is not a holder.
         std::fs::remove_file(d.join("SingletonLock")).unwrap();
         std::os::unix::fs::symlink("host-4000000", d.join("SingletonLock")).unwrap();
-        apply_download_restriction(&d, true, true).unwrap();
+        apply_download_restriction(&d, "Default", true, true).unwrap();
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -838,10 +981,10 @@ mod tests {
         // Denied once, then the profile was reset (Default/ deleted).
         let d = tmp("dl-reset");
         write_prefs(&d, r#"{"a":1}"#);
-        apply_download_restriction(&d, true, true).unwrap();
+        apply_download_restriction(&d, "Default", true, true).unwrap();
         std::fs::remove_dir_all(d.join("Default")).unwrap();
         // A plain launch must not fail: nothing to restore, marker removed.
-        assert_eq!(apply_download_restriction(&d, false, true).unwrap(), None);
+        assert_eq!(apply_download_restriction(&d, "Default", false, true).unwrap(), None);
         assert!(!d.join(DOWNLOAD_MARKER).exists());
         assert!(!d.join("Default/Preferences").exists(), "must not invent one");
         std::fs::remove_dir_all(&d).ok();
@@ -855,9 +998,9 @@ mod tests {
         write_prefs(&d, r#"{"a":1}"#);
         let path = d.join("Default/Preferences");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        apply_download_restriction(&d, true, true).unwrap();
+        apply_download_restriction(&d, "Default", true, true).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        apply_download_restriction(&d, false, true).unwrap();
+        apply_download_restriction(&d, "Default", false, true).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(&d).ok();
     }
@@ -911,13 +1054,131 @@ mod tests {
         ] {
             assert!(!is_chrome_exe(Path::new(p)), "{p}");
         }
-        // The real check: this test binary is alive but not Chrome; a pid
-        // past the system's range is gone.
+        // The real check: a pid past the system's range is gone; this test
+        // process is alive, so never "gone".
         #[cfg(unix)]
         {
-            assert_eq!(lock_holder(std::process::id()), LockHolder::Other);
             assert_eq!(lock_holder(4_000_000), LockHolder::Gone);
+            assert_ne!(lock_holder(std::process::id()), LockHolder::Gone);
         }
+    }
+
+    #[test]
+    fn unsure_lock_holders_lean_towards_held() {
+        let p = |s: &str| PathBuf::from(s);
+        // Linux after a package upgrade under a running Chrome.
+        assert_eq!(classify_exe(&p("/opt/google/chrome/chrome (deleted)"), None), LockHolder::Chrome);
+        // The browser $CHROME_BIN names (Brave, Edge) is ours by file name.
+        let brave = p("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser");
+        assert_eq!(classify_exe(&brave, Some(&brave)), LockHolder::Chrome);
+        let edge = p("/usr/bin/microsoft-edge");
+        assert_eq!(classify_exe(&edge, Some(&edge)), LockHolder::Chrome);
+        assert_eq!(
+            classify_exe(&p("/opt/microsoft/msedge/msedge (deleted)"), Some(&p("/usr/bin/msedge"))),
+            LockHolder::Chrome
+        );
+        // Without $CHROME_BIN pointing at them, browser-looking names are
+        // still treated as possible holders, never as a stale lock.
+        assert_eq!(classify_exe(&brave, None), LockHolder::Unknown);
+        assert_eq!(classify_exe(&edge, None), LockHolder::Unknown);
+        assert_eq!(classify_exe(&p("/usr/local/bin/chromedriver"), None), LockHolder::Unknown);
+        assert_eq!(
+            classify_exe(&p("/Applications/Vivaldi.app/Contents/MacOS/Vivaldi"), None),
+            LockHolder::Unknown
+        );
+        // Only a clearly non-browser program makes the lock stale.
+        assert_eq!(classify_exe(&p("/sbin/launchd"), None), LockHolder::Other);
+        assert_eq!(classify_exe(&p("/usr/bin/python3"), Some(&brave)), LockHolder::Other);
+        // A profile held by that (unknown) browser is never edited.
+        let d = tmp("dl-unsure");
+        write_prefs(&d, r#"{"a":1}"#);
+        #[cfg(unix)]
+        {
+            lock_with_live_pid(&d);
+            assert!(apply_download_restriction_with(&d, "Default", true, true, |_| LockHolder::Unknown).is_err());
+            assert_eq!(prefs_text(&d), r#"{"a":1}"#);
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn windows_lockfile_is_detected() {
+        let d = tmp("winlock");
+        assert!(!windows_lockfile_present(&d));
+        std::fs::write(d.join("lockfile"), b"").unwrap();
+        assert!(windows_lockfile_present(&d));
+        #[cfg(windows)]
+        assert_eq!(profile_held(&d), Some(0));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn picks_the_profile_chrome_will_open() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(profile_directory_arg(&s(&[])), None);
+        assert_eq!(
+            profile_directory_arg(&s(&["--disable-gpu", "--profile-directory=Profile 2"])),
+            Some("Profile 2".into())
+        );
+        assert_eq!(
+            profile_directory_arg(&s(&["--profile-directory", "Work", "--x"])),
+            Some("Work".into())
+        );
+        let d = tmp("localstate");
+        assert_eq!(last_used_profile(&d), "Default");
+        std::fs::write(d.join("Local State"), r#"{"profile":{"last_used":"Profile 1"}}"#).unwrap();
+        assert_eq!(last_used_profile(&d), "Profile 1");
+        std::fs::write(d.join("Local State"), "garbage").unwrap();
+        assert_eq!(last_used_profile(&d), "Default");
+        std::fs::remove_dir_all(&d).ok();
+        for bad in ["", "..", "a/b", "a\\b"] {
+            assert!(check_profile_name(bad).is_err(), "{bad:?}");
+        }
+        // Passing the profile pins it in argv.
+        let a = chrome_args(1, &profile(), &LaunchConfig::default(), Some("Profile 1"));
+        assert!(a.contains(&"--profile-directory=Profile 1".to_string()));
+    }
+
+    #[test]
+    fn deny_edits_the_last_used_profile_of_two_and_restores_it() {
+        let d = tmp("two-profiles");
+        std::fs::create_dir_all(d.join("Default")).unwrap();
+        std::fs::create_dir_all(d.join("Profile 1")).unwrap();
+        std::fs::write(d.join("Default/Preferences"), r#"{"who":"default"}"#).unwrap();
+        std::fs::write(d.join("Profile 1/Preferences"), r#"{"who":"p1"}"#).unwrap();
+        std::fs::write(d.join("Local State"), r#"{"profile":{"last_used":"Profile 1"}}"#).unwrap();
+        let name = last_used_profile(&d);
+        let notice = apply_download_restriction(&d, &name, true, true).unwrap().unwrap();
+        assert!(notice.contains("\"Profile 1\""), "{notice}");
+        let read = |p: &str| std::fs::read_to_string(d.join(p)).unwrap();
+        assert_eq!(read("Profile 1/Preferences"), r#"{"download_restrictions":3,"who":"p1"}"#);
+        assert_eq!(read("Default/Preferences"), r#"{"who":"default"}"#);
+        // Restore goes back to the profile that was edited, even if
+        // last_used moved meanwhile.
+        std::fs::write(d.join("Local State"), r#"{"profile":{"last_used":"Default"}}"#).unwrap();
+        let notice = apply_download_restriction(&d, "Default", false, true).unwrap().unwrap();
+        assert!(notice.contains("\"Profile 1\""), "{notice}");
+        assert_eq!(read("Profile 1/Preferences"), r#"{"who":"p1"}"#);
+        assert_eq!(read("Default/Preferences"), r#"{"who":"default"}"#);
+        assert!(!d.join(DOWNLOAD_MARKER).exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn restoring_into_damaged_preferences_leaves_them_and_goes_on() {
+        let d = tmp("dl-damaged");
+        write_prefs(&d, r#"{"a":1}"#);
+        apply_download_restriction(&d, "Default", true, false).unwrap();
+        // A crash truncates the file.
+        std::fs::write(d.join("Default/Preferences"), "").unwrap();
+        let notice = apply_download_restriction(&d, "Default", false, false)
+            .unwrap()
+            .expect("a notice");
+        assert!(notice.contains(DOWNLOAD_MARKER), "{notice}");
+        assert_eq!(prefs_text(&d), "", "left alone");
+        // With deny set it still fails closed.
+        assert!(apply_download_restriction(&d, "Default", true, false).is_err());
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
@@ -1026,7 +1287,7 @@ mod tests {
     #[test]
     fn default_argv_is_unchanged() {
         assert_eq!(
-            chrome_args(9412, &profile(), &LaunchConfig::default()),
+            chrome_args(9412, &profile(), &LaunchConfig::default(), None),
             vec![
                 "--remote-debugging-port=9412",
                 "--user-data-dir=/tmp/ac/sessions/chrome-default/profile",
@@ -1045,14 +1306,14 @@ mod tests {
             disable_extensions: Some(true),
             ..Default::default()
         };
-        let a = chrome_args(1, &profile(), &l);
+        let a = chrome_args(1, &profile(), &l, None);
         assert!(a.contains(&"--disable-extensions".to_string()));
         assert!(!a.contains(&"--disable-sync".to_string()));
         let l = LaunchConfig {
             disable_sync: Some(true),
             ..Default::default()
         };
-        let a = chrome_args(1, &profile(), &l);
+        let a = chrome_args(1, &profile(), &l, None);
         assert!(a.contains(&"--disable-sync".to_string()));
         assert!(!a.contains(&"--disable-extensions".to_string()));
         // Explicit false is the same as unset.
@@ -1062,8 +1323,8 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            chrome_args(1, &profile(), &l),
-            chrome_args(1, &profile(), &LaunchConfig::default())
+            chrome_args(1, &profile(), &l, None),
+            chrome_args(1, &profile(), &LaunchConfig::default(), None)
         );
     }
 
@@ -1076,7 +1337,7 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let a = chrome_args(1, &profile(), &l);
+        let a = chrome_args(1, &profile(), &l, None);
         assert!(a.contains(&"--remote-allow-origins=http://localhost:3000,https://example.com".to_string()));
         assert!(!a.contains(&"--remote-allow-origins=*".to_string()));
     }
@@ -1084,7 +1345,7 @@ mod tests {
     #[test]
     fn profile_dir_goes_into_user_data_dir() {
         let dir = PathBuf::from("/Users/x/My Profiles/research");
-        let a = chrome_args(1, &dir, &LaunchConfig::default());
+        let a = chrome_args(1, &dir, &LaunchConfig::default(), None);
         // A space stays inside the one argv entry.
         assert_eq!(a[1], "--user-data-dir=/Users/x/My Profiles/research");
     }
@@ -1096,7 +1357,7 @@ mod tests {
             args: vec!["--disable-gpu".into()],
             ..Default::default()
         };
-        let a = chrome_args(1, &profile(), &l);
+        let a = chrome_args(1, &profile(), &l, None);
         let n = a.len();
         assert_eq!(a[n - 2], "--disable-gpu");
         assert_eq!(a[n - 1], "about:blank");
@@ -1125,9 +1386,11 @@ mod tests {
             assert!(e.contains("in use by a running Chrome"), "{e}");
             assert!(e.contains("SingletonLock"), "{e}");
             assert!(e.contains("can be removed"), "{e}");
-            // A pid reused by another program (here: this test binary) is a
-            // stale lock, through the real process check.
-            prepare_profile_dir(&dir, true).unwrap();
+            // A pid reused by a program that clearly isn't a browser is a
+            // stale lock.
+            prepare_profile_dir_with(&dir, true, |_| LockHolder::Other).unwrap();
+            // One that might be a browser still blocks.
+            assert!(prepare_profile_dir_with(&dir, true, |_| LockHolder::Unknown).is_err());
         }
         // A file: refused.
         let file = tmp.join("f");
