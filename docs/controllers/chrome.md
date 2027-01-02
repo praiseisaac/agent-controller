@@ -44,8 +44,11 @@ in its record (`config.port`), else on a hash of its name in 9400–9499. Two
 names can hash to the same port, so a Chrome answering there is attached to
 only if it is **this session's**: the pid in the session profile's
 `SingletonLock` must equal the browser pid CDP reports
-(`SystemInfo.getProcessInfo`). When no live Chrome holds the session's profile,
-the browser on the port can't be ours and is not contacted at all.
+(`SystemInfo.getProcessInfo`). That match is the whole proof: the browser's
+executable name is not checked, so a renamed build, `CHROME_BIN` pointing at
+another Chromium, or a Linux binary replaced by an update still resumes. When
+no live process holds the session's profile lock, the browser on the port
+can't be ours and is not contacted at all.
 
 - Port free → launch there.
 - Port taken by another browser or program, this session's Chrome not running →
@@ -55,13 +58,16 @@ the browser on the port can't be ours and is not contacted at all.
   profile → refused with an error (a second launch on that profile would just
   hand off to the running Chrome). Quit this session's Chrome and retry.
 - Profile held but nothing answers yet (another call for this session is
-  launching it) → waits up to 5 seconds for it to come up, then resumes it, or
-  refuses if it never answers.
+  launching it) → waits up to 15 seconds (as long as a launch itself waits)
+  for it to come up, then resumes it, or refuses if it never answers.
 - After a cold start, the browser answering is checked again. If it is not the
   Chrome just started (a program grabbed the port in between), that new Chrome
   is stopped and the call errors; nothing is attached.
-- The port and pid are saved to the session as soon as Chrome is up, so a
-  later error leaves a browser the next call resumes, not one it refuses.
+- The chosen port is saved to the session before Chrome is launched, and the
+  pid as soon as it is up, so a slow launch, a later error or a second call
+  made meanwhile finds this Chrome on the right port instead of refusing. If
+  the launch times out, the Chrome it left holding the profile is stopped
+  (never one that held the profile before the launch).
 
 Records from older builds already hold `config.port` (the hash), so they get
 the same ownership check; a record with none uses the hash. Where Chrome keeps

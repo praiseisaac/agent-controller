@@ -281,6 +281,47 @@ fn identity_path(profile: &Path) -> Result<PathBuf> {
     Ok(abs.canonicalize().unwrap_or(abs))
 }
 
+/// `ps` listing of every process's pid and command line (no environment).
+fn ps_listing() -> String {
+    std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// The pid of a Firefox running on `profile_dir`, from a `ps` listing: a
+/// `firefox` command launched with `--profile <profile_dir>` (how this
+/// backend starts it). Helper processes (`plugin-container`) don't match.
+fn firefox_on_profile(listing: &str, profile_dir: &Path) -> Option<u32> {
+    let want = format!("--profile {}", profile_dir.display());
+    listing.lines().find_map(|line| {
+        let line = line.trim_start();
+        let (pid, cmd) = line.split_once(char::is_whitespace)?;
+        let exe = cmd.split(" --").next().unwrap_or(cmd);
+        let is_firefox = Path::new(exe.trim())
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with("firefox"));
+        let on_profile = cmd
+            .match_indices(&want)
+            .any(|(i, _)| matches!(cmd[i + want.len()..].chars().next(), None | Some(' ')));
+        (is_firefox && on_profile).then(|| pid.parse().ok()).flatten()
+    })
+}
+
+/// The refusal when this session's Firefox outlived its daemon.
+fn orphan_message(name: &str, pid: u32, profile: &Path, port: Option<u16>) -> String {
+    let on = port.map(|p| format!(" on port {p}")).unwrap_or_default();
+    format!(
+        "firefox/{name}: this session's Firefox (pid {pid}) is still running{on} on its profile \
+         {}, but its daemon is gone, so it can't be driven and a second Firefox can't open that \
+         profile. Quit that Firefox (kill {pid}), then retry.",
+        profile.display()
+    )
+}
+
 /// What answered `ping` at a session's daemon address.
 #[derive(Debug, PartialEq)]
 enum DaemonFound {
@@ -366,6 +407,13 @@ async fn ensure_daemon(
             avoid_daemon.push(want_daemon);
         }
         DaemonFound::Nothing => {}
+    }
+    // No daemon of ours, but a Firefox may still run on this session's
+    // profile (its daemon was killed or crashed). A second Firefox can't open
+    // a profile in use, so name that one instead of failing later.
+    let recorded_port = ports::recorded_port(config, "port");
+    if let Some(pid) = firefox_on_profile(&ps_listing(), profile_dir) {
+        return Err(anyhow!("{}", orphan_message(name, pid, profile_dir, recorded_port)));
     }
     let daemon_port = ports::choose_free_port(
         want_daemon,
@@ -575,6 +623,21 @@ mod port_tests {
         // Project B's daemon is not ours from project A.
         let r = reply(Some(id("default", &pb.to_string_lossy(), 9342)));
         assert!(matches!(classify(Some(&r), "default", &pa), DaemonFound::Other(_)));
+    }
+
+    #[test]
+    fn a_firefox_left_on_our_profile_is_found_and_named() {
+        let prof = Path::new("/store/sessions/firefox/work/profile");
+        let ps = "  101 /usr/sbin/cupsd -l\n\
+  202 /Applications/Firefox Nightly.app/Contents/MacOS/firefox --remote-debugging-port 9342 --remote-allow-hosts localhost,127.0.0.1 --profile /store/sessions/firefox/work/profile --no-remote --new-instance\n\
+  203 /Applications/Firefox Nightly.app/Contents/MacOS/plugin-container.app/Contents/MacOS/plugin-container -isForBrowser --profile /store/sessions/firefox/work/profile\n";
+        assert_eq!(firefox_on_profile(ps, prof), Some(202));
+        // Another session's profile, or one whose path only starts like ours.
+        assert_eq!(firefox_on_profile(ps, Path::new("/store/sessions/firefox/other/profile")), None);
+        let longer = "  303 /usr/bin/firefox --profile /store/sessions/firefox/work/profile2 --headless\n";
+        assert_eq!(firefox_on_profile(longer, prof), None);
+        let msg = orphan_message("work", 202, prof, Some(9342));
+        assert!(msg.contains("pid 202") && msg.contains("port 9342") && msg.contains(&prof.display().to_string()));
     }
 
     #[test]

@@ -65,6 +65,9 @@ BiDi port. The CLI uses a daemon only when the name and profile folder match
   It only ever launches Firefox; it never attaches to a browser already on its
   BiDi port (that is an error). If Firefox starts but the BiDi session can't
   be set up, the daemon stops that Firefox instead of leaving it on the profile.
+- No daemon of ours, but this session's Firefox still runs on its profile (the
+  daemon was killed or crashed) → refused with that Firefox's pid and profile:
+  a second Firefox can't open the profile, so quit that one and retry.
 - The profile path in the identity is absolute and canonical, so two projects
   with a relative store (`AGENT_CONTROLLER_HOME=.ac`) never match each other.
 

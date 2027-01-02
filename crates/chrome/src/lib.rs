@@ -103,7 +103,8 @@ fn plan_port(
 
 /// How long a call waits for this session's Chrome to start answering when its
 /// profile is already held (another call for the same session is mid-launch).
-const STARTUP_WAIT: Duration = Duration::from_secs(5);
+/// Matches how long `launch::launch` itself waits for CDP (~15 s).
+const STARTUP_WAIT: Duration = Duration::from_secs(15);
 
 /// Whether a CDP endpoint answers on `port`.
 async fn cdp_answers(port: u16) -> bool {
@@ -113,16 +114,41 @@ async fn cdp_answers(port: u16) -> bool {
 }
 
 /// Whether the browser on `port` is this session's. Where Chrome keeps a
-/// `SingletonLock` (unix): the lock pid in our profile is the browser pid CDP
-/// reports ([`launch::owns_browser`]); with no live Chrome holding our profile
-/// the other browser is not contacted. Elsewhere (Windows): the browser pid
-/// CDP reports is one this session launched and recorded (`runtime.pids`).
-async fn is_ours(port: u16, profile: &std::path::Path, held: bool, recorded_pids: &[u32]) -> bool {
+/// `SingletonLock` (unix): our profile's lock names a live process
+/// (`lock_live`) and that pid is the browser pid CDP reports
+/// ([`launch::owns_browser`]). That match is the whole proof; the holder's
+/// executable name is not consulted, so a renamed build, `CHROME_BIN` set to
+/// another Chromium, or a Linux binary replaced by an update still resumes.
+/// With no live lock the other browser is not contacted. Elsewhere (Windows):
+/// the browser pid CDP reports is one this session launched (`runtime.pids`).
+async fn is_ours(
+    port: u16,
+    profile: &std::path::Path,
+    lock_live: bool,
+    recorded_pids: &[u32],
+) -> bool {
     if cfg!(unix) {
-        held && launch::owns_browser(port, profile).await
+        lock_live && launch::owns_browser(port, profile).await
     } else {
         owned_by_pid(launch::browser_pid_on(port).await, recorded_pids)
     }
+}
+
+/// The pid in `profile`'s `SingletonLock` if a process by that pid exists,
+/// whatever its executable name. `holder` classifies the pid
+/// ([`launch::lock_holder`] in production).
+fn live_lock_pid(
+    profile: &std::path::Path,
+    holder: impl Fn(u32) -> launch::LockHolder,
+) -> Option<u32> {
+    launch::singleton_pid(profile).filter(|pid| holder(*pid) != launch::LockHolder::Gone)
+}
+
+/// After a failed launch, the Chrome it left behind: the profile's lock pid
+/// if it is live and differs from the one before launching (`before`), so a
+/// browser that already held the profile is never picked.
+fn stranded_pid(before: Option<u32>, after: Option<u32>) -> Option<u32> {
+    after.filter(|a| *a != 0 && Some(*a) != before)
 }
 
 /// The Windows ownership rule: CDP's browser pid is one this session recorded.
@@ -710,8 +736,9 @@ impl BackendFactory for ChromeFactory {
             held_by = launch::profile_held(&own_profile);
         }
         // Whatever answers on the port is not assumed to be ours.
+        let lock_live = live_lock_pid(&own_profile, launch::lock_holder).is_some();
         let proven = answering
-            && is_ours(preferred, &own_profile, held_by.is_some(), &rec.runtime.pids).await;
+            && is_ours(preferred, &own_profile, lock_live, &rec.runtime.pids).await;
         let plan = plan_port(preferred, answering, proven, held_by, |avoid| {
             ports::choose_free_port(preferred, PORT_BASE, PORT_SPAN, avoid)
         });
@@ -731,13 +758,30 @@ impl BackendFactory for ChromeFactory {
         let pid = if running {
             None
         } else {
+            let launched_profile =
+                opts.launch.user_data_dir.clone().unwrap_or_else(|| session_profile.clone());
+            // Save the chosen port before launching: if the launch is slow or
+            // fails, the next call (or one made meanwhile) looks on this port
+            // and waits for this Chrome instead of refusing from the old one.
+            record_launch(rec, port, None, &opts.launch);
+            store.save(rec)?;
+            let lock_before = live_lock_pid(&launched_profile, launch::lock_holder);
             let (pid, notice) =
-                launch::launch(port, session_profile.clone(), &opts.launch).await?;
+                match launch::launch(port, session_profile.clone(), &opts.launch).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        // CDP never came up: stop the Chrome this launch left
+                        // holding the profile, so a retry can start cleanly.
+                        let after = live_lock_pid(&launched_profile, launch::lock_holder);
+                        if let Some(p) = stranded_pid(lock_before, after) {
+                            launch::terminate(p);
+                        }
+                        return Err(e);
+                    }
+                };
             rec.notices.extend(notice);
             // Something else could have taken the port between the check and
             // Chrome binding it; make sure what answers is the Chrome we started.
-            let launched_profile =
-                opts.launch.user_data_dir.clone().unwrap_or_else(|| session_profile.clone());
             let ours = if cfg!(unix) {
                 launch::owns_browser(port, &launched_profile).await
             } else {
@@ -1032,6 +1076,127 @@ mod tests {
             plan_port(9429, true, true, Some(4242), chooser(&[9429])),
             PortPlan::Resume(9429)
         );
+    }
+
+    #[test]
+    fn a_failed_launch_stops_only_the_chrome_it_left() {
+        // No lock before; the launch left pid 4242 holding the profile.
+        assert_eq!(stranded_pid(None, Some(4242)), Some(4242));
+        // A browser already held the profile: never ours to stop.
+        assert_eq!(stranded_pid(Some(777), Some(777)), None);
+        // Nothing holds it, or an unreadable lock.
+        assert_eq!(stranded_pid(None, None), None);
+        assert_eq!(stranded_pid(None, Some(0)), None);
+    }
+
+    #[test]
+    fn a_launch_saved_before_starting_is_waited_for_not_refused() {
+        // Call 1 moved to 9429 and saved it before launching. Call 2 (during
+        // that launch, or after it timed out) looks on 9429, not the hashed
+        // 9428 where another browser answers; once Chrome is up it resumes.
+        let mut rec = SessionRecord::new("chrome/x", Backend::Chrome, "x");
+        rec.config = json!({ "port": 9428 });
+        record_launch(&mut rec, 9429, None, &LaunchConfig::default());
+        assert_eq!(ports::recorded_port(&rec.config, "port"), Some(9429));
+        assert!(rec.runtime.pids.is_empty());
+        assert_eq!(
+            plan_port(9429, true, true, Some(4242), chooser(&[9428, 9429])),
+            PortPlan::Resume(9429)
+        );
+    }
+
+    /// A fake CDP browser on two local ports: `GET /json/version` on the
+    /// first, and a WebSocket on the second answering
+    /// `SystemInfo.getProcessInfo` with `browser_pid`. Returns the HTTP port.
+    async fn fake_cdp(browser_pid: u32) -> u16 {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ws_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = ws_l.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(s).await else { return };
+                    while let Some(Ok(m)) = ws.next().await {
+                        let Ok(txt) = m.into_text() else { continue };
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                            continue;
+                        };
+                        let reply = json!({ "id": v["id"], "result": { "processInfo": [
+                            { "type": "renderer", "id": 1 },
+                            { "type": "browser", "id": browser_pid },
+                        ]}});
+                        let _ = ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                reply.to_string().into(),
+                            ))
+                            .await;
+                    }
+                });
+            }
+        });
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = http.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = http.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = json!({
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/browser/x")
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_holder_with_an_unrecognised_name_still_resumes() {
+        // The lock names a live process that is not called "chrome" (this test
+        // binary: think Brave via CHROME_BIN, or "chrome (deleted)" after a
+        // Linux update). The browser on the port reports that same pid, so it
+        // is ours and the session resumes.
+        let me = std::process::id();
+        let dir = std::env::temp_dir().join(format!("ac-unnamed-holder-{me}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(format!("host-{me}"), dir.join("SingletonLock")).unwrap();
+        // #21's name check does not count it as held...
+        assert_eq!(launch::profile_held(&dir), None);
+        // ...but the lock is live, and the pid proof holds.
+        let live = live_lock_pid(&dir, launch::lock_holder);
+        assert_eq!(live, Some(me));
+        let port = fake_cdp(me).await;
+        let ours = is_ours(port, &dir, live.is_some(), &[]).await;
+        // Another browser (a different pid) on the port is not ours.
+        let other = fake_cdp(me + 1).await;
+        let not_ours = is_ours(other, &dir, live.is_some(), &[]).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ours);
+        assert!(!not_ours);
+        assert_eq!(plan_port(port, true, ours, None, chooser(&[])), PortPlan::Resume(port));
+    }
+
+    #[test]
+    fn a_dead_lock_pid_is_not_live() {
+        let gone = |_| launch::LockHolder::Gone;
+        let dir = std::env::temp_dir().join(format!("ac-dead-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("host-4242", dir.join("SingletonLock")).unwrap();
+        let live = live_lock_pid(&dir, gone);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(live, None);
     }
 
     #[cfg(unix)]
