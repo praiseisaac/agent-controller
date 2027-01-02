@@ -42,7 +42,9 @@ pub fn registry(backend: Backend) -> Result<Box<dyn BackendFactory>> {
 }
 
 /// Open (resume or cold-start) the session for `backend`+`opts`, persisting the
-/// record. Returns the controller and the resolved session id.
+/// record. Returns the controller, the resolved session id, and any notices
+/// the backend left for the caller (shown on stderr by the CLI, returned in
+/// the tool result by MCP).
 ///
 /// `opts.launch` arrives as this invocation's overrides and leaves as the
 /// effective launch settings (config file → env → overrides), so backends
@@ -51,7 +53,7 @@ pub async fn create(
     store: &SessionStore,
     backend: Backend,
     mut opts: Options,
-) -> Result<(Box<dyn Controller>, String)> {
+) -> Result<(Box<dyn Controller>, String, Vec<String>)> {
     let factory = registry(backend)?;
     opts.launch = LaunchConfig::resolve(store.home(), backend, &opts.launch)?;
     let ident = factory.identify(&opts).await?;
@@ -62,5 +64,6 @@ pub async fn create(
     rec.touch();
     let ctrl = factory.open(&mut rec, store, &opts).await?;
     store.save(&rec)?;
-    Ok((ctrl, ident.id))
+    let notices = std::mem::take(&mut rec.notices);
+    Ok((ctrl, ident.id, notices))
 }

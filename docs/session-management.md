@@ -107,6 +107,14 @@ height = 800        # set only one and the other is derived at that ratio
 # headless = false  # chrome/firefox; safari cannot
 # args = []         # extra browser CLI args (chrome/firefox)
 
+# Chrome-only hardening; firefox/safari ignore these. Defaults keep today's
+# behaviour. See docs/controllers/chrome.md "Hardening options".
+# user_data_dir = "~/agent-profiles/research"  # default: per-session isolated profile
+# deny_downloads = false                       # true: refuse every download
+# disable_extensions = false                   # true: --disable-extensions
+# disable_sync = false                         # true: --disable-sync
+# remote_allow_origins = ["http://localhost:3000"]  # default "*"
+
 [launch.chrome]     # per-backend overrides, same keys; args concatenate
 args = ["--disable-gpu"]
 [launch.firefox]
@@ -120,9 +128,28 @@ Precedence, lowest to highest: built-in defaults → `[launch]` → `[launch.<ba
 factory resolves this once per invocation into `Options.launch`, so backends
 never read the file or environment. Unknown keys are an error, not ignored.
 
+The Chrome hardening keys have matching flags (`--user-data-dir DIR`,
+`--deny-downloads`, `--disable-extensions`, `--disable-sync`,
+`--remote-allow-origins A,B`) and MCP args (`user_data_dir`, `deny_downloads`,
+`disable_extensions`, `disable_sync`, `remote_allow_origins`). They have no
+environment variables. Defaults and why one would set each:
+
+| key | default | set it to |
+|---|---|---|
+| `user_data_dir` | the session's own isolated profile | reuse a profile made for automation. Never one a running Chrome holds (refused); Chrome's own default data folder is refused too; avoid your everyday profile, since the agent gets its cookies and saved logins |
+| `deny_downloads` | `false` | stop pages from putting files on disk. Holds between commands (a profile preference set on cold start) and is re-sent over CDP on each call; a resumed call that asks for it fails if the browser can't be confirmed as the session's |
+| `disable_extensions` | `false` | keep third-party extensions in the profile away from the pages the agent drives |
+| `disable_sync` | `false` | turn off Chrome Sync, so the profile doesn't sync with a Google account (it does not prevent signing in to Google) |
+| `remote_allow_origins` | `*` | limit which web origins may open the DevTools socket; `*` lets any page try |
+
+A bad value is an error, not ignored: a relative or non-directory
+`user_data_dir`, an empty `remote_allow_origins`, or an entry that is not `*` or
+`scheme://host[:port]`.
+
 Launch settings apply only when a browser is **cold-started**; a resumed session
 keeps its running window as-is (its `session.json` records the `launch` values
-it started under).
+it started under). The exception is `deny_downloads`: it is applied on every
+call, and once a session has denied downloads it keeps denying them.
 
 ## Artifacts are filed per session
 
