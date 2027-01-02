@@ -1158,14 +1158,36 @@ mod tests {
         port
     }
 
+    /// A live process with a name that is plainly not a browser (`sleep`),
+    /// started by the test and killed when dropped.
+    #[cfg(unix)]
+    struct NotABrowser(std::process::Child);
+    #[cfg(unix)]
+    impl NotABrowser {
+        fn start() -> Self {
+            NotABrowser(std::process::Command::new("sleep").arg("60").spawn().unwrap())
+        }
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for NotABrowser {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_live_holder_with_an_unrecognised_name_still_resumes() {
-        // The lock names a live process that is not called "chrome" (this test
-        // binary: think Brave via CHROME_BIN, or "chrome (deleted)" after a
-        // Linux update). The browser on the port reports that same pid, so it
-        // is ours and the session resumes.
-        let me = std::process::id();
+        // The lock names a live process whose name #21's classifier does not
+        // take for Chrome (a `sleep` child here; in real life a build it
+        // doesn't know). The browser on the port reports that same pid, so it
+        // is ours and the session resumes: no name check gates the proof.
+        let holder = NotABrowser::start();
+        let me = holder.pid();
         let dir = std::env::temp_dir().join(format!("ac-unnamed-holder-{me}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1203,12 +1225,13 @@ mod tests {
     #[test]
     fn a_stale_lock_whose_pid_is_not_chrome_does_not_block_the_session() {
         // Finding 4 (fixed in #21's `profile_held`): the lock's pid is alive
-        // but is this test binary, not Chrome. It is not held, so the
-        // session cold-starts instead of being refused.
+        // but is a program that isn't a browser (a `sleep` child). It is not
+        // held, so the session cold-starts instead of being refused.
+        let holder = NotABrowser::start();
         let dir = std::env::temp_dir().join(format!("ac-stale-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::os::unix::fs::symlink(format!("host-{}", std::process::id()), dir.join("SingletonLock"))
+        std::os::unix::fs::symlink(format!("host-{}", holder.pid()), dir.join("SingletonLock"))
             .unwrap();
         let held = launch::profile_held(&dir);
         let _ = std::fs::remove_dir_all(&dir);
